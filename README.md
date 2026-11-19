@@ -1,0 +1,7 @@
+# skill-pi-config-sync
+
+Pi skill for reviewing and synchronizing the approved Pi configuration files through WebDAV.
+
+The workflow is plan-first: it generates a redacted plan, requires explicit confirmation before applying changes, verifies local SHA256 and remote WebDAV ETags, and creates local backups before writes.
+
+See [`SKILL.md`](SKILL.md) for usage and scope.
