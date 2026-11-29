@@ -14,7 +14,13 @@ def src(value):
         return pi_sync.Source()
     if isinstance(value, bytes):
         return pi_sync.Source(value)
+    if isinstance(value, str):
+        return pi_sync.Source(value.encode("utf-8"))
     return pi_sync.Source(json.dumps(value, ensure_ascii=False).encode())
+
+
+def ids(plan):
+    return [unit["id"] for unit in plan["units"]]
 
 
 class SyncCoreTests(unittest.TestCase):
@@ -23,40 +29,64 @@ class SyncCoreTests(unittest.TestCase):
         remote = pi_sync.Source(b'{\n  "b": [2], "a": 1\n}\n')
         plan = pi_sync.plan_file("models.json", local, remote)
         self.assertEqual(plan["action"], "unchanged")
-        self.assertFalse(plan["automatic"])
-        self.assertFalse(plan["conflicts"])
+        self.assertFalse(plan["units"])
 
     def test_auth_newer_expiry_updates_older_side(self):
         local = src({"x": {"type": "oauth", "expires": 2000000000000, "access": "LOCAL_SECRET"}})
         remote = src({"x": {"type": "oauth", "expires": 1000000000000, "access": "REMOTE_SECRET"}})
         plan = pi_sync.plan_file("auth.json", local, remote)
-        self.assertEqual(plan["automatic"][0]["action"], "update_remote")
+        self.assertEqual(plan["units"][0]["auto"], "update_remote")
+        self.assertEqual(plan["units"][0]["reason"], "newer_expires")
         out_local, out_remote = pi_sync.compute_file_outputs("auth.json", local, remote, plan, {})
         self.assertEqual(json.loads(out_remote), json.loads(local.data))
         self.assertNotIn("LOCAL_SECRET", json.dumps(plan))
         self.assertNotIn("REMOTE_SECRET", json.dumps(plan))
 
-    def test_auth_sentinel_is_conflict(self):
+    def test_auth_sentinel_requires_explicit_decision(self):
         local = src({"x": {"expires": pi_sync.EXPIRES_SENTINEL, "key": "LOCAL_SECRET"}})
         remote = src({"x": {"expires": 2000000000000, "key": "REMOTE_SECRET"}})
         plan = pi_sync.plan_file("auth.json", local, remote)
-        self.assertEqual(len(plan["conflicts"]), 1)
+        self.assertEqual(len(plan["units"]), 1)
+        self.assertIsNone(plan["units"][0].get("auto"))
+        with self.assertRaises(pi_sync.ConflictError):
+            pi_sync.validate_resolutions([plan], {})
 
     def test_settings_ignores_non_whitelist_and_union_list(self):
         local = src({"defaultModel": "a", "packages": ["one"], "theme": "local", "localOnly": 1})
         remote = src({"defaultModel": "a", "packages": ["two"], "theme": "remote", "remoteOnly": 2})
         plan = pi_sync.plan_file("settings.json", local, remote)
-        ids = {x["id"] for x in plan["conflicts"]}
-        self.assertIn("settings.json:field:packages", ids)
-        self.assertNotIn("settings.json:field:theme", ids)
+        self.assertEqual(ids(plan), ["settings.json:json:/packages"])
+        self.assertIn("union", plan["units"][0]["allowed"])
         out_local, out_remote = pi_sync.compute_file_outputs(
             "settings.json", local, remote, plan,
-            {"settings.json:field:packages": "union"},
+            {"settings.json:json:/packages": "union"},
         )
         self.assertEqual(json.loads(out_local)["packages"], ["one", "two"])
         self.assertEqual(json.loads(out_remote)["packages"], ["one", "two"])
         self.assertEqual(json.loads(out_local)["theme"], "local")
         self.assertEqual(json.loads(out_remote)["theme"], "remote")
+
+    def test_models_provider_diff_is_fine_grained(self):
+        local = src({"p1": {"baseURL": "https://a", "apiKey": "LOCAL_SECRET", "models": ["m1"]}})
+        remote = src({"p1": {"baseURL": "https://b", "apiKey": "REMOTE_SECRET", "models": ["m2"]}})
+        plan = pi_sync.plan_file("models.json", local, remote)
+        self.assertEqual(
+            ids(plan),
+            ["models.json:json:/p1/apiKey", "models.json:json:/p1/baseURL", "models.json:json:/p1/models"],
+        )
+        # 单块覆盖：只对 baseURL 用本地值，others skip
+        resolutions = {
+            "models.json:json:/p1/apiKey": "skip",
+            "models.json:json:/p1/baseURL": "local",
+            "models.json:json:/p1/models": "remote",
+        }
+        out_local, out_remote = pi_sync.compute_file_outputs("models.json", local, remote, plan, resolutions)
+        merged_local = json.loads(out_local)
+        merged_remote = json.loads(out_remote)
+        self.assertEqual(merged_local["p1"]["baseURL"], "https://a")
+        self.assertEqual(merged_remote["p1"]["baseURL"], "https://a")
+        self.assertEqual(merged_local["p1"]["models"], ["m2"])
+        self.assertEqual(merged_remote["p1"]["apiKey"], "REMOTE_SECRET")
 
     def test_web_search_reports_types_only(self):
         local = src({"ssrf": True, "apiKey": "LOCAL_SECRET"})
@@ -67,12 +97,45 @@ class SyncCoreTests(unittest.TestCase):
         self.assertIn("apiKey", serialized)
         self.assertNotIn("True", serialized)
 
+    def test_markdown_hunk_resolution(self):
+        local = src("# T\n\nline a\nline b\nline c\n")
+        remote = src("# T\n\nline a\nLINE B\nline c\n")
+        plan = pi_sync.plan_file("AGENTS.md", local, remote)
+        self.assertEqual(plan["action"], "conflict")
+        self.assertEqual(len(plan["units"]), 1)
+        unit = plan["units"][0]
+        out_local, out_remote = pi_sync.compute_file_outputs(
+            "AGENTS.md", local, remote, plan, {unit["id"]: "local"}
+        )
+        self.assertEqual(out_local, local.data)
+        self.assertEqual(out_remote, local.data)
+        out_local, out_remote = pi_sync.compute_file_outputs(
+            "AGENTS.md", local, remote, plan, {unit["id"]: "skip"}
+        )
+        self.assertEqual(out_local, local.data)
+        self.assertEqual(out_remote, remote.data)
+
+    def test_markdown_multiple_hunks_are_independent(self):
+        local = src("a\nb\nc\nd\ne\nf\ng\n")
+        remote = src("A\nb\nc\nd\ne\nf\nG\n")
+        plan = pi_sync.plan_file("mcp-catalog.md", local, remote)
+        self.assertEqual(len(plan["units"]), 2)
+        first, second = plan["units"]
+        out_local, out_remote = pi_sync.compute_file_outputs(
+            "mcp-catalog.md", local, remote, plan,
+            {first["id"]: "local", second["id"]: "remote"},
+        )
+        self.assertEqual(out_local, b"a\nb\nc\nd\ne\nf\nG\n")
+        self.assertEqual(out_remote, b"a\nb\nc\nd\ne\nf\nG\n")
+
     def test_unresolved_conflict_rejected(self):
         local = src({"a": 1})
         remote = src({"a": 2})
         plan = pi_sync.plan_file("models.json", local, remote)
         with self.assertRaises(pi_sync.ConflictError):
             pi_sync.validate_resolutions([plan], {})
+        with self.assertRaises(pi_sync.SyncError):
+            pi_sync.validate_resolutions([plan], {"models.json:json:/a": "union"})
 
     def test_plan_contains_no_values_or_secrets(self):
         local = src({"p": {"apiKey": "TOP_SECRET", "models": []}})
@@ -81,6 +144,104 @@ class SyncCoreTests(unittest.TestCase):
         text = json.dumps(plan, ensure_ascii=False)
         self.assertNotIn("TOP_SECRET", text)
         self.assertNotIn("OTHER_SECRET", text)
+
+    def test_rendered_diff_redacts_json_secrets(self):
+        local = src({"p1": {"apiKey": "TOP_SECRET", "models": ["m1"]}})
+        remote = src({"p1": {"apiKey": "OTHER_SECRET", "models": ["m2"]}})
+        plan = pi_sync.plan_file("models.json", local, remote)
+        rendered = pi_sync.format_plan(
+            {"local_root": "/tmp", "base_url": "https://x/", "files": [plan]},
+            {"models.json": local},
+            {"models.json": remote},
+        )
+        self.assertNotIn("TOP_SECRET", rendered)
+        self.assertNotIn("OTHER_SECRET", rendered)
+        self.assertIn("sha=", rendered)
+        self.assertIn("models.json:json:/p1/models", rendered)
+
+    def test_rendered_diff_can_hide_all_values(self):
+        local = src({"p1": {"baseURL": "https://a"}})
+        remote = src({"p1": {"baseURL": "https://b"}})
+        plan = pi_sync.plan_file("models.json", local, remote)
+        rendered = pi_sync.format_plan(
+            {"local_root": "/tmp", "base_url": "https://x/", "files": [plan]},
+            {"models.json": local},
+            {"models.json": remote},
+            show_values=False,
+        )
+        self.assertNotIn("https://a", rendered)
+        self.assertNotIn("https://b", rendered)
+        self.assertIn("models.json:json:/p1/baseURL", rendered)
+
+    def test_rendered_markdown_redacts_inline_secrets(self):
+        local = src("配置\nWebDAV 密码：`LOCALPASSWORD123`\n")
+        remote = src("配置\nWebDAV 密码：`REMOTEPASSWORD456`\n")
+        plan = pi_sync.plan_file("AGENTS.md", local, remote)
+        rendered = pi_sync.format_plan(
+            {"local_root": "/tmp", "base_url": "https://x/", "files": [plan]},
+            {"AGENTS.md": local},
+            {"AGENTS.md": remote},
+        )
+        self.assertNotIn("LOCALPASSWORD123", rendered)
+        self.assertNotIn("REMOTEPASSWORD456", rendered)
+
+    def test_resolution_file_is_supported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "resolutions.json"
+            path.write_text('{"models.json:json:/a": "remote"}', encoding="utf-8")
+            resolutions = pi_sync.collect_resolutions([], [], [str(path)])
+        self.assertEqual(resolutions, {"models.json:json:/a": "remote"})
+
+    def test_union_keeps_local_order_then_remote(self):
+        local = src({"packages": ["a", "b"]})
+        remote = src({"packages": ["b", "c"]})
+        plan = pi_sync.plan_file("settings.json", local, remote)
+        out_local, _ = pi_sync.compute_file_outputs(
+            "settings.json", local, remote, plan, {plan["units"][0]["id"]: "union"}
+        )
+        self.assertEqual(json.loads(out_local)["packages"], ["a", "b", "c"])
+
+    def test_plan_round_trip_matches_recomputed_plan(self):
+        """apply 时的快照校验依赖 stored plan == 重算 plan。"""
+        fixtures = {
+            "AGENTS.md": (src("a\nb\nc\n"), src("a\nB\nc\n")),
+            "auth.json": (src({"x": {"expires": 2000000000000}}), src({"x": {"expires": 1000000000000}})),
+            "models.json": (src({"p": {"models": ["a"]}}), src({"p": {"models": ["b"]}})),
+            "settings.json": (src({"packages": ["a"]}), src({"packages": ["b"]})),
+            "presets-plus/config.json": (src({"a": 1}), src({"a": 2})),
+            "web-search.json": (src({"ssrf": True}), src({"ssrf": False})),
+            "mcp-catalog.md": (src("x\n"), src("y\n")),
+        }
+        for path, (local, remote) in fixtures.items():
+            plan = pi_sync.plan_file(path, local, remote)
+            stored = pi_sync.parse_json(pi_sync.canonical_json(plan), path)
+            self.assertEqual(pi_sync.plan_file(path, local, remote), stored)
+
+    def test_decision_template_prefills_suggestions(self):
+        local = src({"p": {"models": ["a"]}})
+        remote = src({"p": {"models": ["b"], "baseURL": "u"}})
+        plan = pi_sync.plan_file("models.json", local, remote)
+        template = pi_sync._decision_template({"files": [plan]})
+        self.assertEqual(template["models.json:json:/p/baseURL"], "remote")
+        self.assertEqual(template["models.json:json:/p/models"], "skip")
+        # 模板原样传回时，带建议的块仍按建议执行
+        self.assertEqual(
+            pi_sync.compute_file_outputs("models.json", local, remote, plan, template)[0],
+            pi_sync.compute_file_outputs(
+                "models.json", local, remote, plan,
+                {"models.json:json:/p/baseURL": "remote", "models.json:json:/p/models": "skip"},
+            )[0],
+        )
+
+    def test_skip_keeps_both_sides_untouched(self):
+        local = src({"p": {"baseURL": "https://a"}})
+        remote = src({"p": {"baseURL": "https://b"}})
+        plan = pi_sync.plan_file("models.json", local, remote)
+        out_local, out_remote = pi_sync.compute_file_outputs(
+            "models.json", local, remote, plan, {plan["units"][0]["id"]: "skip"}
+        )
+        self.assertEqual(out_local, local.data)
+        self.assertEqual(out_remote, remote.data)
 
 
 if __name__ == "__main__":
