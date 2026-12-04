@@ -243,6 +243,40 @@ class SyncCoreTests(unittest.TestCase):
         self.assertEqual(out_local, local.data)
         self.assertEqual(out_remote, remote.data)
 
+    def test_excluded_entry_only_diff_is_unchanged(self):
+        local = src({"kimi-coding": {"type": "oauth", "expires": 2000000000000, "access": "LOCAL"}})
+        remote = src({"kimi-coding": {"type": "oauth", "expires": 1000000000000, "access": "REMOTE"}})
+        plan = pi_sync.plan_file("auth.json", local, remote)
+        self.assertEqual(plan["action"], "unchanged")
+        self.assertFalse(plan["units"])
+        self.assertEqual(plan["excluded"], ["kimi-coding"])
+        self.assertNotIn("LOCAL", json.dumps(plan))
+        self.assertNotIn("REMOTE", json.dumps(plan))
+        out_local, out_remote = pi_sync.compute_file_outputs("auth.json", local, remote, plan, {})
+        self.assertEqual(out_local, local.data)
+        self.assertEqual(out_remote, remote.data)
+
+    def test_excluded_entry_never_enters_units(self):
+        local = src({"kimi-coding": {"access": "LOCAL"}, "other": {"key": "a"}})
+        remote = src({"kimi-coding": {"access": "REMOTE"}, "other": {"key": "b"}})
+        plan = pi_sync.plan_file("auth.json", local, remote)
+        self.assertEqual(ids(plan), ["auth.json:json:/other"])
+        out_local, out_remote = pi_sync.compute_file_outputs(
+            "auth.json", local, remote, plan, {"auth.json:json:/other": "local"}
+        )
+        # 被排除的条目两端各自保留原值，不跟随另一边移动
+        self.assertEqual(json.loads(out_local)["kimi-coding"], {"access": "LOCAL"})
+        self.assertEqual(json.loads(out_remote)["kimi-coding"], {"access": "REMOTE"})
+        self.assertEqual(json.loads(out_remote)["other"], {"key": "a"})
+
+    def test_exclusion_is_scoped_to_auth_json(self):
+        # 其他文件里的同名键照常参与同步
+        local = src({"kimi-coding": {"models": ["a"]}})
+        remote = src({"kimi-coding": {"models": ["b"]}})
+        plan = pi_sync.plan_file("models.json", local, remote)
+        self.assertEqual(ids(plan), ["models.json:json:/kimi-coding/models"])
+        self.assertNotIn("excluded", plan)
+
 
 if __name__ == "__main__":
     unittest.main()

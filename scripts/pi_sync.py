@@ -45,6 +45,11 @@ SETTINGS_FIELDS: tuple[str, ...] = (
     "defaultThinkingLevel",
 )
 EXPIRES_SENTINEL = 9007199254740991
+# 固定排除：这些顶层条目永不参与差异计算，也不会被写入；两端各自保留原值。
+# 键为文件路径，值为条目前缀（小写匹配）。
+EXCLUDED_JSON_KEYS: dict[str, tuple[str, ...]] = {
+    "auth.json": ("kimi",),
+}
 PLAN_VERSION = 2
 TIMEOUT_SECONDS = 30
 VALUE_LIMIT = 600
@@ -454,6 +459,26 @@ def _markdown_plan(path: str, local: Source, remote: Source) -> dict[str, Any]:
     return _file_plan(path, local, remote, _text_units(path, local, remote))
 
 
+def _is_excluded_key(path: str, key: str) -> bool:
+    prefixes = EXCLUDED_JSON_KEYS.get(path, ())
+    lowered = key.lower()
+    return any(lowered.startswith(prefix) for prefix in prefixes)
+
+
+def _without_excluded(path: str, obj: Mapping[str, Any]) -> dict[str, Any]:
+    if not EXCLUDED_JSON_KEYS.get(path):
+        return dict(obj)
+    return {key: value for key, value in obj.items() if not _is_excluded_key(path, key)}
+
+
+def _excluded_names(path: str, *objects: Mapping[str, Any]) -> list[str]:
+    names: set[str] = set()
+    for obj in objects:
+        if isinstance(obj, Mapping):
+            names.update(key for key in obj if _is_excluded_key(path, key))
+    return sorted(names)
+
+
 def _json_plan(
     path: str,
     local: Source,
@@ -464,7 +489,21 @@ def _json_plan(
         return _single_file_plan(path, local, remote)
     local_obj = _parse_or_empty(local, path)
     remote_obj = _parse_or_empty(remote, path)
-    return _file_plan(path, local, remote, _json_units(path, local_obj, remote_obj, max_depth))
+    excluded = _excluded_names(path, local_obj, remote_obj)
+    plan = _file_plan(
+        path,
+        local,
+        remote,
+        _json_units(
+            path,
+            _without_excluded(path, local_obj),
+            _without_excluded(path, remote_obj),
+            max_depth,
+        ),
+    )
+    if excluded:
+        plan["excluded"] = excluded
+    return plan
 
 
 def _settings_plan(path: str, local: Source, remote: Source) -> dict[str, Any]:
@@ -1144,6 +1183,9 @@ def format_plan(
         lines.append(f"\n【{path}】{file_plan['action']}：{len(units)} 块差异")
         lines.append(f"  本地: {local_state}")
         lines.append(f"  云端: {remote_state}")
+        excluded = file_plan.get("excluded") or []
+        if excluded:
+            lines.append(f"  固定排除（不参与同步，两端各自保留）: {', '.join(str(name) for name in excluded)}")
         for index, unit in enumerate(units[:max_units], 1):
             if unit.get("auto") is None:
                 pending += 1

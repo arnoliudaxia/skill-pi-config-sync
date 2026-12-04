@@ -115,6 +115,7 @@ WebDAV 地址与账户写在本 skill 中；密码**不保存**，每次运行�
 - `AGENTS.md`、`mcp-catalog.md`：先做换行规范化，再按行级 hunk 比较；每个 hunk 是一块可独立决策的差异。若各 hunk 选择不同来源，输出统一使用 `\n` 换行；若全部取同一侧，则原样保留该侧字节。
 - `presets-plus/config.json`：整文件级比较，语义相同即无差异，不同则整体成一块。
 - `auth.json`：按顶层条目成块（不把同一份 token 包拆散）。两端都有且 `expires` 都是现实有效值时取较新者作为建议；缺失、相同、哨兵值或异常日期没有建议，必须用户决策。
+- **固定排除**：`EXCLUDED_JSON_KEYS` 里的条目不参与差异计算、不进计划、不被写入，两端各自保留原值；当前为 `auth.json` 的 `kimi*` 条目。计划视图会标出被排除的条目名（只列键名，不含值）；被排除的条目永远不需要 `--resolve`。
 - `models.json`、`web-search.json`：按最小路径递归成块，例如 `models.json:json:/openai/apiKey` 与 `models.json:json:/openai/models` 分别决策。
 - `settings.json`：只比较五个允许字段（`defaultProvider`、`defaultModel`、`packages`、`enabledModels`、`defaultThinkingLevel`），其他字段永不参与差异也永不被改写。
 
