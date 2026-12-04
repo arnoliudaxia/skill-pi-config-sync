@@ -115,9 +115,10 @@ WebDAV 地址与账户写在本 skill 中；密码**不保存**，每次运行�
 - `AGENTS.md`、`mcp-catalog.md`：先做换行规范化，再按行级 hunk 比较；每个 hunk 是一块可独立决策的差异。若各 hunk 选择不同来源，输出统一使用 `\n` 换行；若全部取同一侧，则原样保留该侧字节。
 - `presets-plus/config.json`：整文件级比较，语义相同即无差异，不同则整体成一块。
 - `auth.json`：按顶层条目成块（不把同一份 token 包拆散）。两端都有且 `expires` 都是现实有效值时取较新者作为建议；缺失、相同、哨兵值或异常日期没有建议，必须用户决策。
-- **固定排除**：`EXCLUDED_JSON_KEYS` 里的条目不参与差异计算、不进计划、不被写入，两端各自保留原值；当前为 `auth.json` 的 `kimi*` 条目。计划视图会标出被排除的条目名（只列键名，不含值）；被排除的条目永远不需要 `--resolve`。
+- **固定排除（顶层键）**：`EXCLUDED_JSON_KEYS` 里的条目不参与差异计算、不进计划、不被同步覆盖，两端各自保留原值；当前为 `auth.json` 的 `kimi*` 条目。计划视图会标出被排除的条目名（只列键名，不含值）；被排除的条目永远不需要 `--resolve`。
+- **固定排除（包）**：`EXCLUDED_PACKAGES` 按文件和数组字段配置；当前只排除 `settings.json` → `packages` 中的 `npm:@companion-ai/feynman`。支持字符串及 `{ "source": "npm:@companion-ai/feynman", ... }` 对象，也识别该 source 的非空 `@版本/标签/范围` 后缀。严格按包名、大小写匹配，不把相似前缀、其他 scope、git/本地路径或 `name` 字段猜作同包。整个排除条目（含版本、资源过滤等配置）不参与比较、差异块或值展示，不从一端上传/复制到另一端，不被覆盖或删除；`local` / `remote` / `union` 只处理普通包，再保留每端自己的排除条目及其顺序，`skip` 完全保留原样。由于 WebDAV 写入整个 JSON 文件，更新普通字段时仍会重新序列化目标端已有的排除条目，而非从来源端带入。包内容不写入计划；完整文件 SHA256/ETag 仍参与并发校验，因此只修改排除条目也会使旧计划失效。
 - `models.json`、`web-search.json`：按最小路径递归成块，例如 `models.json:json:/openai/apiKey` 与 `models.json:json:/openai/models` 分别决策。
-- `settings.json`：只比较五个允许字段（`defaultProvider`、`defaultModel`、`packages`、`enabledModels`、`defaultThinkingLevel`），其他字段永不参与差异也永不被改写。
+- `settings.json`：只比较五个允许字段（`defaultProvider`、`defaultModel`、`packages`、`enabledModels`、`defaultThinkingLevel`），其他字段永不参与差异也永不被改写。即使文件单边缺失也按允许字段处理，不整体复制文件；被排除包不会随文件创建带入。包比较将缺失字段、空数组和仅含排除包的数组视为相同的空普通包集合；普通包仍按原数组顺序及完整 JSON 值比较、union 去重（不按包名折叠不同版本/对象）。选择空集合可能写入 `packages: []`。保留排除包时若决策会把该字段替换为非数组，则安全拒绝写入。排除条目尽量保留原数组索引，普通包数量变化时位置可能相应移动，但排除条目之间的顺序和全部配置不变。修改脚本后应重新生成计划，不沿用旧计划。
 
 ## 安全限制
 

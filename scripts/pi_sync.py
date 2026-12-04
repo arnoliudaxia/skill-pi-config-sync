@@ -50,6 +50,10 @@ EXPIRES_SENTINEL = 9007199254740991
 EXCLUDED_JSON_KEYS: dict[str, tuple[str, ...]] = {
     "auth.json": ("kimi",),
 }
+# 文件 + 数组字段作用域；值为不带版本的 npm source，严格匹配包名。
+EXCLUDED_PACKAGES: dict[str, dict[str, tuple[str, ...]]] = {
+    "settings.json": {"packages": ("npm:@companion-ai/feynman",)},
+}
 PLAN_VERSION = 2
 TIMEOUT_SECONDS = 30
 VALUE_LIMIT = 600
@@ -506,12 +510,50 @@ def _json_plan(
     return plan
 
 
+def _is_excluded_package(path: str, name: str, item: Any) -> bool:
+    source = item.get("source") if isinstance(item, dict) else item
+    if not isinstance(source, str):
+        return False
+    for package in EXCLUDED_PACKAGES.get(path, {}).get(name, ()):
+        # npm scoped names contain @ themselves; only a suffix AFTER the full
+        # identity is a version. No prefix/case/path/alias normalization.
+        if source == package or (source.startswith(package + "@") and len(source) > len(package) + 1):
+            return True
+    return False
+
+
+def _package_projection(path: str, obj: Mapping[str, Any]) -> dict[str, Any]:
+    result = dict(obj)
+    for name in EXCLUDED_PACKAGES.get(path, {}):
+        value = result.get(name, [])
+        if isinstance(value, list):
+            # Missing and empty arrays have the same package membership.
+            result[name] = [item for item in value if not _is_excluded_package(path, name, item)]
+    return result
+
+
+def _restore_packages(
+    path: str, name: str, original: Mapping[str, Any], output: dict[str, Any],
+) -> None:
+    old = original.get(name)
+    excluded = [(i, item) for i, item in enumerate(old)
+                if _is_excluded_package(path, name, item)] if isinstance(old, list) else []
+    if not excluded:
+        return
+    value = output.get(name, [])
+    if not isinstance(value, list):
+        # A malformed scalar cannot represent a package list plus private entries.
+        raise SyncError(f"{path} /{name} 非数组，无法安全保留固定排除包")
+    value = copy.deepcopy(value)
+    for index, item in excluded:
+        value.insert(min(index, len(value)), copy.deepcopy(item))
+    output[name] = value
+
+
 def _settings_plan(path: str, local: Source, remote: Source) -> dict[str, Any]:
-    # 缺失端的 settings.json 按文件整体复制；否则只比较五个允许字段。
-    if local.exists != remote.exists:
-        return _single_file_plan(path, local, remote)
-    local_obj = _parse_or_empty(local, path)
-    remote_obj = _parse_or_empty(remote, path)
+    # 即使文件单边缺失也按字段决策，禁止整文件复制带入私有包。
+    local_obj = _package_projection(path, _parse_or_empty(local, path))
+    remote_obj = _package_projection(path, _parse_or_empty(remote, path))
     filtered_local = {name: local_obj[name] for name in SETTINGS_FIELDS if name in local_obj}
     filtered_remote = {name: remote_obj[name] for name in SETTINGS_FIELDS if name in remote_obj}
     return _file_plan(path, local, remote, _json_units(path, filtered_local, filtered_remote))
@@ -653,15 +695,23 @@ def _merge_json(
     units: Sequence[Mapping[str, Any]],
     resolutions: Mapping[str, str],
 ) -> tuple[bytes | None, bytes | None]:
-    origin_local = _parse_or_empty(local, path)
-    origin_remote = _parse_or_empty(remote, path)
-    local_out = copy.deepcopy(origin_local)
-    remote_out = copy.deepcopy(origin_remote)
+    raw_local = _parse_or_empty(local, path)
+    raw_remote = _parse_or_empty(remote, path)
+    origin_local = _package_projection(path, raw_local)
+    origin_remote = _package_projection(path, raw_remote)
+    # Output starts from originals: skipped/unrelated fields stay byte-equivalent.
+    local_out = copy.deepcopy(raw_local)
+    remote_out = copy.deepcopy(raw_remote)
     for unit in units:
         segments = unpointer(str(unit["locator"]))
         choice = _choice_for(unit, resolutions)
         if choice == "skip":
             continue
+        private_array = len(segments) == 1 and segments[0] in EXCLUDED_PACKAGES.get(path, {})
+        if private_array:
+            # Strip each destination before applying, then restore ONLY its own entries.
+            for output in (local_out, remote_out):
+                output.pop(segments[0], None)
         if choice == "union":
             local_present, local_value = _get_pointer(origin_local, segments)
             remote_present, remote_value = _get_pointer(origin_remote, segments)
@@ -675,14 +725,20 @@ def _merge_json(
             merged = _merge_list(local_value, remote_value)
             _set_pointer(local_out, segments, True, merged)
             _set_pointer(remote_out, segments, True, merged)
+            if private_array:
+                _restore_packages(path, segments[0], raw_local, local_out)
+                _restore_packages(path, segments[0], raw_remote, remote_out)
             continue
         source = origin_local if choice == "local" else origin_remote
         present, value = _get_pointer(source, segments)
         _set_pointer(local_out, segments, present, value)
         _set_pointer(remote_out, segments, present, value)
+        if private_array:
+            _restore_packages(path, segments[0], raw_local, local_out)
+            _restore_packages(path, segments[0], raw_remote, remote_out)
     return (
-        _serialized_object(local, local_out, path),
-        _serialized_object(remote, remote_out, path),
+        _serialized_object(local, local_out, path) if local.exists or local_out else None,
+        _serialized_object(remote, remote_out, path) if remote.exists or remote_out else None,
     )
 
 
@@ -1130,8 +1186,8 @@ def _render_unit(
     kind = unit.get("kind")
     if kind == "json":
         segments = unpointer(str(unit.get("locator", "/")))
-        local_obj = _parse_or_empty(local, path) if local is not None else {}
-        remote_obj = _parse_or_empty(remote, path) if remote is not None else {}
+        local_obj = _package_projection(path, _parse_or_empty(local, path)) if local is not None else {}
+        remote_obj = _package_projection(path, _parse_or_empty(remote, path)) if remote is not None else {}
         local_present, local_value = _get_pointer(local_obj, segments)
         remote_present, remote_value = _get_pointer(remote_obj, segments)
         result.append(f"      本地: {render_value(local_value, segments) if local_present else '（不存在）'}")
