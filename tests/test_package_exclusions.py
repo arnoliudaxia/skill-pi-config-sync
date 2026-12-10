@@ -39,11 +39,11 @@ class PackageExclusionTests(unittest.TestCase):
         local = {"packages": ["one", LOCAL, PACKAGE], "theme": "left"}
         remote = {"packages": [REMOTE, "two"], "theme": "right"}
         expected = {"local": (["one"], ["one"]), "remote": (["two"], ["two"]),
-                    "union": (["one", "two"], ["one", "two"]), "skip": (["one"], ["two"])}
+                    "skip": (["one"], ["two"])}
         for choice, ordinary in expected.items():
             with self.subTest(choice=choice):
                 plan, (left, right) = self.outputs(local, remote, choice)
-                self.assertEqual(ids(plan), [UNIT])
+                self.assertEqual(ids(plan), ["settings.json:pkg:one", "settings.json:pkg:two"])
                 for value, private, normal in [(left, [LOCAL, PACKAGE], ordinary[0]),
                                                (right, [REMOTE], ordinary[1])]:
                     items = value["packages"]
@@ -53,6 +53,15 @@ class PackageExclusionTests(unittest.TestCase):
                 self.assertEqual(right["theme"], "right")
                 if choice == "skip":
                     self.assertEqual((left, right), (local, remote))
+        # union 对包块无效，且必须以清晰错误拒绝
+        left_source, right_source = src(local), src(remote)
+        plan = pi_sync.plan_file("settings.json", left_source, right_source)
+        with self.assertRaises(pi_sync.SyncError) as caught:
+            pi_sync.compute_file_outputs(
+                "settings.json", left_source, right_source, plan,
+                {"settings.json:pkg:one": "union", "settings.json:pkg:two": "skip"},
+            )
+        self.assertIn("union", str(caught.exception))
 
     def test_excluded_content_never_rendered_or_planned(self):
         local, remote = src({"packages": [LOCAL, "one"]}), src({"packages": [REMOTE, "two"]})
@@ -68,7 +77,7 @@ class PackageExclusionTests(unittest.TestCase):
     def test_missing_fields_empty_arrays_and_missing_files_all_choices(self):
         for empty in [{}, {"packages": []}, None, {"packages": [LOCAL]}]:
             for reverse in [False, True]:
-                for choice in ["local", "remote", "union", "skip"]:
+                for choice in ["local", "remote", "skip"]:
                     left, right = empty, {"packages": [REMOTE, "normal"]}
                     if reverse:
                         left, right = right, left
@@ -77,7 +86,7 @@ class PackageExclusionTests(unittest.TestCase):
                         left_normal = ["normal"] if reverse else []
                         right_normal = [] if reverse else ["normal"]
                         expected = {"local": [left_normal, left_normal], "remote": [right_normal, right_normal],
-                                    "union": [["normal"], ["normal"]], "skip": [left_normal, right_normal]}[choice]
+                                    "skip": [left_normal, right_normal]}[choice]
                         for original, output, normal in zip([left, right], outputs, expected):
                             original_items = (original or {}).get("packages", [])
                             items = (output or {}).get("packages", [])
@@ -103,7 +112,14 @@ class PackageExclusionTests(unittest.TestCase):
             with self.subTest(item=item):
                 self.assertFalse(pi_sync._is_excluded_package("settings.json", "packages", item))
                 plan = pi_sync.plan_file("settings.json", src({"packages": [item]}), src({"packages": []}))
-                self.assertEqual(ids(plan), [UNIT])
+                if isinstance(item, str):
+                    # 普通包：逐包成块，ID 可逆且与 :json:/:text:/:file 不冲突
+                    self.assertEqual(ids(plan), [f"settings.json:pkg:{pi_sync.encode_package_id(item)}"])
+                    self.assertEqual(pi_sync.decode_package_id(ids(plan)[0].split(":pkg:", 1)[1]), item)
+                else:
+                    # 无法确定包标识：退回整数组块并标注
+                    self.assertEqual(ids(plan), [UNIT])
+                    self.assertEqual(plan["packages_fallback"], "unidentifiable")
 
     def test_scope_does_not_leak(self):
         for path, field in [("models.json", "packages"), ("web-search.json", "packages"),
@@ -114,7 +130,7 @@ class PackageExclusionTests(unittest.TestCase):
             result = pi_sync.compute_file_outputs(path, local, remote, plan, {plan["units"][0]["id"]: "local"})
             self.assertEqual(json.loads(result[1])[field], [PACKAGE])
         local, remote = src({"packages": [{"source": "normal", "skills": [PACKAGE]}]}), src({"packages": []})
-        self.assertEqual(ids(pi_sync.plan_file("settings.json", local, remote)), [UNIT])
+        self.assertEqual(ids(pi_sync.plan_file("settings.json", local, remote)), ["settings.json:pkg:normal"])
 
     def test_roundtrip_recompute_and_concurrency_checks(self):
         local = {path: pi_sync.Source() for path in pi_sync.FILES}

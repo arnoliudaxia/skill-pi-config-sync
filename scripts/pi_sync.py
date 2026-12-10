@@ -34,7 +34,6 @@ FILES: tuple[str, ...] = (
     "settings.json",
     "presets-plus/config.json",
     "web-search.json",
-    "mcp-catalog.md",
 )
 DEFAULT_BASE_URL = "https://dav.jianguoyun.com/dav/配置同步/pi/"
 SETTINGS_FIELDS: tuple[str, ...] = (
@@ -50,11 +49,35 @@ EXPIRES_SENTINEL = 9007199254740991
 EXCLUDED_JSON_KEYS: dict[str, tuple[str, ...]] = {
     "auth.json": ("kimi",),
 }
+# 固定排除（Markdown 段落）：由对应 skill 的 setup 流程管理的段落不参与比较，
+# 不成差异块、不从一端传到另一端、不被覆盖或删除；两端各自保留。
+# 段落范围：从匹配前缀的标题行起，到下一个同级或更高级标题（# / ##）或文件末尾。
+EXCLUDED_MD_SECTIONS: dict[str, tuple[str, ...]] = {
+    "AGENTS.md": ("## Self-Improving", "## Proactivity"),
+}
 # 文件 + 数组字段作用域；值为不带版本的 npm source，严格匹配包名。
 EXCLUDED_PACKAGES: dict[str, dict[str, tuple[str, ...]]] = {
     "settings.json": {"packages": ("npm:@companion-ai/feynman",)},
 }
-PLAN_VERSION = 2
+# 逐包差异块作用域：只有这些文件的这些数组字段按“包标识”成块。
+# 其余文件与字段（含 settings.json 的其他允许字段）仍按整数组成块。
+PACKAGE_FIELDS: dict[str, tuple[str, ...]] = {"settings.json": ("packages",)}
+# 包标识 -> 差异块 ID 的转义白名单；其余字符一律按 UTF-8 字节写成 %XX（大写十六进制）。
+# 结果只含 [A-Za-z0-9-._~:/@+%]，因此是单个无空格 token，可逆且不与 :json:/:text:/:file 冲突。
+PACKAGE_ID_SAFE = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/@+"
+)
+# 包标识里出现 URL userinfo（scheme://user:pass@host）视为疑似凭据。
+# 这类标识不写进计划/差异报告/决策文件，改退回整数组块（ID 不含任何包标识）。
+CREDENTIAL_IN_IDENTITY = re.compile(r"://[^/\s]*@")
+# 退回整数组块的原因 -> 屏幕/报告标注。
+PACKAGE_FALLBACK_NOTES: dict[str, str] = {
+    "duplicate": "存在重复包，整数组成块，local/remote 可能连带删除另一端独有包",
+    "unidentifiable": "存在无法识别包标识的条目，整数组成块，local/remote 可能连带删除另一端独有包",
+    "non_array": "packages 字段存在非数组，整数组成块，local/remote 可能连带删除另一端独有包",
+    "credential": "包标识疑似含凭据（不写入计划），整数组成块，local/remote 可能连带删除另一端独有包",
+}
+PLAN_VERSION = 5
 TIMEOUT_SECONDS = 30
 VALUE_LIMIT = 600
 DEFAULT_MAX_LINES = 12
@@ -66,6 +89,8 @@ SENSITIVE_KEY_PATTERN = re.compile(
 )
 TOKEN_SHAPE_PATTERN = re.compile(r"^(?:[A-Za-z0-9_\-+/=]{32,}|eyJ[A-Za-z0-9_\-.]{20,})$")
 TOKEN_INLINE_PATTERN = re.compile(r"[A-Za-z0-9_\-+/=]{32,}")
+# URL userinfo（scheme://user:pass@host）一律当成凭据脱敏。
+URL_USERINFO_PATTERN = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)([^/\s@]+)@")
 INLINE_SECRET_PATTERN = re.compile(
     r"((?:password|passwd|pwd|secret|token|api[-_]?key|access[-_]?key|authorization|bearer|"
     r"密码|密钥|令牌)[^\s:：=]{0,24}[:：=]\s*[`\"']?)([^\s`\"',;）)]{6,})",
@@ -79,6 +104,11 @@ class SyncError(Exception):
 
 class ConflictError(SyncError):
     pass
+
+
+# 逐包重建用的内部哨兵；JSON 值永远不会等于它们。
+_KEEP_OWN = object()
+_ABSENT = object()
 
 
 @dataclass
@@ -340,13 +370,52 @@ def _text_opcodes(
     ).get_opcodes()
 
 
+def _md_tokenize(
+    path: str, lines: Sequence[str]
+) -> tuple[list[str], list[tuple[int, int]], dict[str, list[list[str]]]]:
+    """把 Markdown 行序列变成 token 序列：普通行原样；每个排除段落整体换成
+    一个与内容无关的占位符 token（\x00+前缀），两端同一前缀的段落视为相同。
+    返回 (tokens, 每个 token 的原始行区间[0起,不含尾], 前缀->本端段落原文列表)。"""
+    prefixes = EXCLUDED_MD_SECTIONS.get(path, ())
+    if prefixes and any("\x00" in line for line in lines):
+        raise SyncError(f"{path} 含 NUL 字符，无法安全处理排除段落")
+    tokens: list[str] = []
+    spans: list[tuple[int, int]] = []
+    sections: dict[str, list[list[str]]] = {}
+    i = 0
+    while i < len(lines):
+        prefix = next((p for p in prefixes if lines[i].startswith(p)), None)
+        if prefix is None:
+            tokens.append(lines[i])
+            spans.append((i, i + 1))
+            i += 1
+            continue
+        j = i + 1
+        while j < len(lines) and not (lines[j].startswith("# ") or lines[j].startswith("## ")):
+            j += 1
+        tokens.append("\x00" + prefix)
+        spans.append((i, j))
+        sections.setdefault(prefix, []).append(list(lines[i:j]))
+        i = j
+    return tokens, spans, sections
+
+
+def _md_pure_excluded(local_tokens: Sequence[str], remote_tokens: Sequence[str]) -> bool:
+    """差异两侧都只含排除段落占位符：直接忽略，两端各自保留。"""
+    return bool(local_tokens or remote_tokens) and all(
+        token.startswith("\x00") for token in (*local_tokens, *remote_tokens)
+    )
+
+
 def _text_units(path: str, local: Source, remote: Source) -> list[dict[str, Any]]:
     local_lines = _text_parts(path, local.data)
     remote_lines = _text_parts(path, remote.data)
+    local_tokens, local_spans, _ = _md_tokenize(path, local_lines)
+    remote_tokens, remote_spans, _ = _md_tokenize(path, remote_lines)
     units: list[dict[str, Any]] = []
     index = 0
-    for tag, i1, i2, j1, j2 in _text_opcodes(local_lines, remote_lines):
-        if tag == "equal":
+    for tag, i1, i2, j1, j2 in _text_opcodes(local_tokens, remote_tokens):
+        if tag == "equal" or _md_pure_excluded(local_tokens[i1:i2], remote_tokens[j1:j2]):
             continue
         index += 1
         change = {"insert": "remote_only", "delete": "local_only", "replace": "modified"}[tag]
@@ -357,8 +426,8 @@ def _text_units(path: str, local: Source, remote: Source) -> list[dict[str, Any]
                 "index": index,
                 "change": change,
                 "allowed": ["local", "remote", "skip"],
-                "local_lines": [i1 + 1, i2] if i2 > i1 else None,
-                "remote_lines": [j1 + 1, j2] if j2 > j1 else None,
+                "local_lines": [local_spans[i1][0] + 1, local_spans[i2 - 1][1]] if i2 > i1 else None,
+                "remote_lines": [remote_spans[j1][0] + 1, remote_spans[j2 - 1][1]] if j2 > j1 else None,
             }
         )
     return units
@@ -459,8 +528,17 @@ def _markdown_plan(path: str, local: Source, remote: Source) -> dict[str, Any]:
     if local.exists != remote.exists or not local.exists:
         return _single_file_plan(path, local, remote)
     if _text_parts(path, local.data) == _text_parts(path, remote.data):
-        return _file_plan(path, local, remote, [])
-    return _file_plan(path, local, remote, _text_units(path, local, remote))
+        units: list[dict[str, Any]] = []
+    else:
+        units = _text_units(path, local, remote)
+    plan = _file_plan(path, local, remote, units)
+    names: set[str] = set()
+    for source in (local, remote):
+        _, _, sections = _md_tokenize(path, _text_parts(path, source.data))
+        names.update(sections)
+    if names:
+        plan["excluded"] = sorted(names)
+    return plan
 
 
 def _is_excluded_key(path: str, key: str) -> bool:
@@ -550,13 +628,175 @@ def _restore_packages(
     output[name] = value
 
 
+def _package_identity(item: Any) -> str | None:
+    """包标识：字符串条目取其本身，对象条目取其 source 字段。
+
+    精确、大小写敏感，不做前缀/相似匹配。无法确定标识时返回 None。
+    """
+    if isinstance(item, str):
+        return item or None
+    if isinstance(item, dict):
+        source = item.get("source")
+        if isinstance(source, str) and source:
+            return source
+    return None
+
+
+def encode_package_id(identity: str) -> str:
+    """把包标识编码成单个无空格 token；可逆且不与 :json:/:text:/:file 形式的 ID 冲突。"""
+    parts: list[str] = []
+    for character in identity:
+        if character in PACKAGE_ID_SAFE:
+            parts.append(character)
+        else:
+            parts.extend(f"%{byte:02X}" for byte in character.encode("utf-8", "surrogatepass"))
+    return "".join(parts)
+
+
+def decode_package_id(token: str) -> str:
+    """encode_package_id 的逆运算；只接受规范形式，否则报错。"""
+    raw = bytearray()
+    index = 0
+    while index < len(token):
+        character = token[index]
+        if character == "%":
+            digits = token[index + 1 : index + 3]
+            if len(digits) != 2 or any(digit not in "0123456789ABCDEF" for digit in digits):
+                raise SyncError("包差异块 ID 转义无效")
+            raw.append(int(digits, 16))
+            index += 3
+        elif character in PACKAGE_ID_SAFE:
+            raw.extend(character.encode("utf-8"))
+            index += 1
+        else:
+            raise SyncError("包差异块 ID 含未转义字符")
+    try:
+        identity = raw.decode("utf-8", "surrogatepass")
+    except UnicodeDecodeError:
+        raise SyncError("包差异块 ID 转义无效") from None
+    if encode_package_id(identity) != token:
+        raise SyncError("包差异块 ID 转义无效")
+    return identity
+
+
+def _package_unit_id(path: str, name: str, identity: str) -> str:
+    return f"{path}:pkg:{encode_package_id(identity)}"
+
+
+def _package_array_ids() -> dict[str, str]:
+    """整数组包决策 ID -> 文件路径（仅用于给出针对性的拒绝信息）。"""
+    return {
+        f"{path}:json:{pointer([name])}": path
+        for path, names in PACKAGE_FIELDS.items()
+        for name in names
+    }
+
+
+def _package_index(value: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """已剔除排除包的数组 -> {标识: 条目}（保持数组顺序）。
+
+    无法逐包比较时返回 (None, 原因)；原因用于退回整数组块并在视图中标注。
+    """
+    if not isinstance(value, list):
+        return None, "non_array"
+    index: dict[str, Any] = {}
+    for item in value:
+        identity = _package_identity(item)
+        if identity is None:
+            return None, "unidentifiable"
+        if identity in index:
+            return None, "duplicate"
+        index[identity] = item
+    return index, None
+
+
+def _package_diff(
+    local_index: Mapping[str, Any],
+    remote_index: Mapping[str, Any],
+) -> list[tuple[str, bool, Any, bool, Any]]:
+    """按“本地顺序在前、云端独有在后”列出标识相同但 JSON 不同或仅一侧存在的包。"""
+    order = list(local_index) + [identity for identity in remote_index if identity not in local_index]
+    diffs: list[tuple[str, bool, Any, bool, Any]] = []
+    for identity in order:
+        local_present = identity in local_index
+        remote_present = identity in remote_index
+        local_value = local_index.get(identity)
+        remote_value = remote_index.get(identity)
+        if local_present and remote_present and canonical_token(local_value) == canonical_token(remote_value):
+            continue
+        diffs.append((identity, local_present, local_value, remote_present, remote_value))
+    return diffs
+
+
+def _package_units(
+    path: str,
+    name: str,
+    local_value: Any,
+    remote_value: Any,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """逐包差异块；包块永远不带 auto / reason / 预填决策。"""
+    local_index, reason = _package_index(local_value)
+    if reason is None:
+        remote_index, reason = _package_index(remote_value)
+    if reason is not None or local_index is None or remote_index is None:
+        return [], reason or "unidentifiable"
+    for identity in list(local_index) + [item for item in remote_index if item not in local_index]:
+        if CREDENTIAL_IN_IDENTITY.search(identity):
+            return [], "credential"
+    units: list[dict[str, Any]] = []
+    for identity, local_present, local_item, remote_present, remote_item in _package_diff(
+        local_index, remote_index
+    ):
+        if local_present and remote_present:
+            change = "modified"
+        elif local_present:
+            change = "local_only"
+        else:
+            change = "remote_only"
+        units.append(
+            {
+                "id": _package_unit_id(path, name, identity),
+                "kind": "pkg",
+                "locator": pointer([name]),
+                "change": change,
+                "allowed": ["local", "remote", "skip"],
+                "local_type": json_type(local_item, not local_present),
+                "remote_type": json_type(remote_item, not remote_present),
+            }
+        )
+    return units, None
+
+
 def _settings_plan(path: str, local: Source, remote: Source) -> dict[str, Any]:
     # 即使文件单边缺失也按字段决策，禁止整文件复制带入私有包。
     local_obj = _package_projection(path, _parse_or_empty(local, path))
     remote_obj = _package_projection(path, _parse_or_empty(remote, path))
     filtered_local = {name: local_obj[name] for name in SETTINGS_FIELDS if name in local_obj}
     filtered_remote = {name: remote_obj[name] for name in SETTINGS_FIELDS if name in remote_obj}
-    return _file_plan(path, local, remote, _json_units(path, filtered_local, filtered_remote))
+    package_units: list[dict[str, Any]] = []
+    fallback: str | None = None
+    for name in PACKAGE_FIELDS.get(path, ()):
+        units, reason = _package_units(
+            path, name, filtered_local.get(name, []), filtered_remote.get(name, [])
+        )
+        if reason is not None:
+            # 无法逐包比较：保留整数组块，但去掉自动建议（整数组决策会连带删除）。
+            fallback = fallback or reason
+            continue
+        package_units.extend(units)
+        filtered_local.pop(name, None)
+        filtered_remote.pop(name, None)
+    json_units = _json_units(path, filtered_local, filtered_remote)
+    if fallback is not None:
+        locators = {pointer([name]) for name in PACKAGE_FIELDS.get(path, ())}
+        for unit in json_units:
+            if unit.get("locator") in locators:
+                unit.pop("auto", None)
+                unit.pop("reason", None)
+    plan = _file_plan(path, local, remote, json_units + package_units)
+    if fallback is not None:
+        plan["packages_fallback"] = fallback
+    return plan
 
 
 def _single_json_file_plan(path: str, local: Source, remote: Source) -> dict[str, Any]:
@@ -576,7 +816,7 @@ def plan_file(path: str, local: Source, remote: Source) -> dict[str, Any]:
     """根据两份当前快照生成只含元数据的单文件计划。"""
     if path not in FILES:
         raise SyncError(f"拒绝白名单外路径: {path}")
-    if path in ("AGENTS.md", "mcp-catalog.md"):
+    if path == "AGENTS.md":
         return _markdown_plan(path, local, remote)
     if path == "presets-plus/config.json":
         return _single_json_file_plan(path, local, remote)
@@ -612,6 +852,17 @@ def _merge_list(local: list[Any], remote: list[Any]) -> list[Any]:
     return result
 
 
+def _reject_choice(unit: Mapping[str, Any], identity: str, choice: str) -> None:
+    if choice in unit.get("allowed", []):
+        return
+    if unit.get("kind") == "pkg" and choice == "union":
+        raise SyncError(
+            f"包差异块 {identity} 不支持 union（会连带安装或卸载其他包）；"
+            "请对该包单独选择 local / remote / skip"
+        )
+    raise SyncError(f"差异 {identity} 不允许解决方案 {choice}")
+
+
 def _choice_for(unit: Mapping[str, Any], resolutions: Mapping[str, str]) -> str:
     """显式决策优先于自动建议；都没有则拒绝。"""
     identity = unit["id"]
@@ -622,12 +873,12 @@ def _choice_for(unit: Mapping[str, Any], resolutions: Mapping[str, str]) -> str:
         choice = {"update_remote": "local", "update_local": "remote"}.get(auto, "") if auto else ""
         if not choice:
             raise ConflictError(f"差异未解决: {identity}")
-    if choice not in unit.get("allowed", []):
-        raise SyncError(f"差异 {identity} 不允许解决方案 {choice}")
+    _reject_choice(unit, identity, choice)
     return choice
 
 
 def _merge_file_units(
+    path: str,
     local: Source,
     remote: Source,
     units: Sequence[Mapping[str, Any]],
@@ -638,10 +889,32 @@ def _merge_file_units(
     local_out, remote_out = local.data, remote.data
     choice = _choice_for(units[0], resolutions)
     if choice == "local":
-        remote_out = local.data
+        remote_out = _md_copy_bytes(path, local, remote)
     elif choice == "remote":
-        local_out = remote.data
+        local_out = _md_copy_bytes(path, remote, local)
     return local_out, remote_out
+
+
+def _md_copy_bytes(path: str, source: Source, destination: Source) -> bytes:
+    """整文件复制时排除段落不随文件带入目标端；目标端已有自己的排除段落则拒绝覆盖。"""
+    if not EXCLUDED_MD_SECTIONS.get(path):
+        return source.data
+    lines = _text_parts(path, source.data)
+    tokens, spans, sections = _md_tokenize(path, lines)
+    data = source.data
+    if sections:
+        kept = [
+            line
+            for token, (start, end) in zip(tokens, spans)
+            if not token.startswith("\x00")
+            for line in lines[start:end]
+        ]
+        data = "".join(kept).encode("utf-8")
+    if destination.exists:
+        _, _, own = _md_tokenize(path, _text_parts(path, destination.data))
+        if own:
+            raise SyncError(f"{path}: 整文件决策会覆盖目标端排除段落，拒绝；请人工处理")
+    return data
 
 
 def _text_bytes(original: Source, text: str) -> bytes:
@@ -662,30 +935,129 @@ def _assemble_text(
 ) -> tuple[bytes | None, bytes | None]:
     local_lines = _text_parts(path, local.data)
     remote_lines = _text_parts(path, remote.data)
+    local_tokens, _, local_sections = _md_tokenize(path, local_lines)
+    remote_tokens, _, remote_sections = _md_tokenize(path, remote_lines)
+    sections = {"local": local_sections, "remote": remote_sections}
+    cursors = {"local": {p: 0 for p in local_sections}, "remote": {p: 0 for p in remote_sections}}
+    out: dict[str, list[str]] = {"local": [], "remote": []}
     by_id = {unit["id"]: unit for unit in units}
-    local_out: list[str] = []
-    remote_out: list[str] = []
+
+    def take_section(side: str, prefix: str) -> list[str]:
+        occurrences = sections[side].get(prefix, [])
+        cursor = cursors[side].get(prefix, 0)
+        if cursor >= len(occurrences):
+            return []
+        cursors[side][prefix] = cursor + 1
+        return occurrences[cursor]
+
+    def emit(side: str, tokens: Sequence[str]) -> dict[str, int]:
+        """输出 token 序列；占位符展开为本端自己的下一段原文（没有则丢弃）。"""
+        consumed: dict[str, int] = {}
+        for token in tokens:
+            if token.startswith("\x00"):
+                prefix = token[1:]
+                chunk = take_section(side, prefix)
+                if chunk:
+                    out[side].extend(chunk)
+                    consumed[prefix] = consumed.get(prefix, 0) + 1
+            else:
+                out[side].append(token)
+        return consumed
+
+    def placeholder_counts(tokens: Sequence[str]) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for token in tokens:
+            if token.startswith("\x00"):
+                counts[token[1:]] = counts.get(token[1:], 0) + 1
+        return counts
+
+    def keep_own(i1: int, i2: int, j1: int, j2: int) -> None:
+        emit("local", local_tokens[i1:i2])
+        emit("remote", remote_tokens[j1:j2])
+
     index = 0
-    for tag, i1, i2, j1, j2 in _text_opcodes(local_lines, remote_lines):
-        if tag == "equal":
-            local_out.extend(local_lines[i1:i2])
-            remote_out.extend(remote_lines[j1:j2])
+    for tag, i1, i2, j1, j2 in _text_opcodes(local_tokens, remote_tokens):
+        if tag == "equal" or _md_pure_excluded(local_tokens[i1:i2], remote_tokens[j1:j2]):
+            keep_own(i1, i2, j1, j2)
             continue
         index += 1
         unit = by_id.get(f"{path}:text:{index}")
         if unit is None:
             raise SyncError(f"内部错误：文本差异与计划不一致: {path}")
         choice = _choice_for(unit, resolutions)
+        if choice == "skip":
+            keep_own(i1, i2, j1, j2)
+            continue
         if choice == "local":
-            local_out.extend(local_lines[i1:i2])
-            remote_out.extend(local_lines[i1:i2])
-        elif choice == "remote":
-            local_out.extend(remote_lines[j1:j2])
-            remote_out.extend(remote_lines[j1:j2])
+            src, dst = "local", "remote"
+            src_tokens, dst_tokens = local_tokens[i1:i2], remote_tokens[j1:j2]
         else:
-            local_out.extend(local_lines[i1:i2])
-            remote_out.extend(remote_lines[j1:j2])
-    return _text_bytes(local, "".join(local_out)), _text_bytes(remote, "".join(remote_out))
+            src, dst = "remote", "local"
+            src_tokens, dst_tokens = remote_tokens[j1:j2], local_tokens[i1:i2]
+        emit(src, src_tokens)
+        consumed = emit(dst, src_tokens)
+        # 目标端被替换区间内自己的排除段落不得丢失：补足未被源块消耗的部分。
+        for prefix, count in placeholder_counts(dst_tokens).items():
+            for _ in range(max(0, count - consumed.get(prefix, 0))):
+                out[dst].extend(take_section(dst, prefix))
+    return _text_bytes(local, "".join(out["local"])), _text_bytes(remote, "".join(out["remote"]))
+
+
+def _apply_package_units(
+    path: str,
+    name: str,
+    raw_local: Mapping[str, Any],
+    raw_remote: Mapping[str, Any],
+    local_out: dict[str, Any],
+    remote_out: dict[str, Any],
+    units: Sequence[Mapping[str, Any]],
+    resolutions: Mapping[str, str],
+) -> None:
+    """按逐包决策重建两端普通包数组；固定排除包只由各自原值恢复。"""
+    local_index, _ = _package_index(_package_projection(path, raw_local).get(name, []))
+    remote_index, _ = _package_index(_package_projection(path, raw_remote).get(name, []))
+    if local_index is None or remote_index is None:
+        raise SyncError(f"计划与当前快照不一致，无法逐包重建: {path} {pointer([name])}")
+    by_id = {
+        _package_unit_id(path, name, identity): identity
+        for identity, *_ in _package_diff(local_index, remote_index)
+    }
+    identities = [str(unit.get("id")) for unit in units]
+    if len(set(identities)) != len(identities) or set(identities) != set(by_id):
+        raise SyncError(f"计划与当前快照不一致，无法逐包重建: {path} {pointer([name])}")
+    decisions = {by_id[str(unit["id"])]: _choice_for(unit, resolutions) for unit in units}
+
+    def desired(identity: str) -> Any:
+        choice = decisions.get(identity)
+        if choice in (None, "skip"):
+            return _KEEP_OWN
+        source = local_index if choice == "local" else remote_index
+        return source.get(identity, _ABSENT)
+
+    for output, raw, own_index, other_index in (
+        (local_out, raw_local, local_index, remote_index),
+        (remote_out, raw_remote, remote_index, local_index),
+    ):
+        rebuilt: list[Any] = []
+        # 保留本端原有条目的相对顺序；值可能来自另一端（两端不同且已决策）。
+        for identity, entry in own_index.items():
+            target = desired(identity)
+            if target is _ABSENT:
+                continue
+            rebuilt.append(copy.deepcopy(entry if target is _KEEP_OWN else target))
+        # 本端新增的条目按来源端数组顺序追加到末尾。
+        for identity in other_index:
+            if identity in own_index:
+                continue
+            target = desired(identity)
+            if target is _KEEP_OWN or target is _ABSENT:
+                continue
+            rebuilt.append(copy.deepcopy(target))
+        if rebuilt or name in raw:
+            output[name] = rebuilt
+        else:
+            output.pop(name, None)
+        _restore_packages(path, name, raw, output)
 
 
 def _merge_json(
@@ -702,7 +1074,30 @@ def _merge_json(
     # Output starts from originals: skipped/unrelated fields stay byte-equivalent.
     local_out = copy.deepcopy(raw_local)
     remote_out = copy.deepcopy(raw_remote)
-    for unit in units:
+    package_units = [unit for unit in units if unit.get("kind") == "pkg"]
+    json_units = [unit for unit in units if unit.get("kind") != "pkg"]
+    if package_units:
+        names = PACKAGE_FIELDS.get(path, ())
+        if not names:
+            raise SyncError(f"计划含非法包差异块: {path}")
+        locators = {pointer([name]) for name in names}
+        if any(str(unit.get("locator")) in locators for unit in json_units):
+            raise SyncError("计划同时含包差异块与整数组包差异块，拒绝混合决策")
+        for name in names:
+            subset = [unit for unit in package_units if str(unit.get("locator")) == pointer([name])]
+            if subset:
+                _apply_package_units(
+                    path, name, raw_local, raw_remote, local_out, remote_out, subset, resolutions
+                )
+        consumed = {
+            str(unit.get("id"))
+            for name in names
+            for unit in package_units
+            if str(unit.get("locator")) == pointer([name])
+        }
+        if consumed != {str(unit.get("id")) for unit in package_units}:
+            raise SyncError(f"计划含定位符无效的包差异块: {path}")
+    for unit in json_units:
         segments = unpointer(str(unit["locator"]))
         choice = _choice_for(unit, resolutions)
         if choice == "skip":
@@ -762,10 +1157,10 @@ def compute_file_outputs(
     if not kinds:
         return local.data, remote.data
     if kinds == {"file"}:
-        return _merge_file_units(local, remote, units, resolutions)
+        return _merge_file_units(path, local, remote, units, resolutions)
     if kinds == {"text"}:
         return _assemble_text(path, local, remote, units, resolutions)
-    if kinds == {"json"}:
+    if kinds <= {"json", "pkg"}:
         return _merge_json(path, local, remote, units, resolutions)
     raise SyncError(f"计划含未知或混合差异类型: {path}")
 
@@ -825,6 +1220,22 @@ def validate_resolutions(files: Sequence[Mapping[str, Any]], resolutions: Mappin
         for unit in file_plan.get("units", [])
     }
     unknown = sorted(set(resolutions) - set(units))
+    array_ids = _package_array_ids()
+    per_package_paths = {
+        file_plan.get("path")
+        for file_plan in files
+        if file_plan.get("packages_fallback") is None
+    }
+    blocked = [
+        identity
+        for identity in unknown
+        if identity in array_ids and array_ids[identity] in per_package_paths
+    ]
+    if blocked:
+        raise SyncError(
+            "packages 已改为逐包差异块，禁止整数组 local/remote/union 决策: "
+            f"{', '.join(blocked)}；请按包逐项决策（settings.json:pkg:<包标识>）"
+        )
     if unknown:
         raise SyncError(f"决策含未知差异 ID: {', '.join(unknown)}")
     unresolved = sorted(
@@ -835,8 +1246,7 @@ def validate_resolutions(files: Sequence[Mapping[str, Any]], resolutions: Mappin
     if unresolved:
         raise ConflictError(f"仍有未解决差异，拒绝 apply: {', '.join(unresolved)}")
     for identity, choice in resolutions.items():
-        if choice not in units[identity].get("allowed", []):
-            raise SyncError(f"差异 {identity} 不允许解决方案 {choice}")
+        _reject_choice(units[identity], identity, choice)
 
 
 def normalize_base_url(base_url: str) -> str:
@@ -1072,13 +1482,19 @@ def _looks_like_token(value: str) -> bool:
     return len(value) >= 32 and any(ch.isdigit() for ch in value) and any(ch.isalpha() for ch in value)
 
 
+def _redact_userinfo(text: str) -> str:
+    """URL 里的 user:pass@ 部分只保留长度与指纹。"""
+    return URL_USERINFO_PATTERN.sub(lambda m: f"{m.group(1)}{_mask(m.group(2))}@", text)
+
+
 def _redact_line(text: str) -> str:
     """文本差异也要脱敏：疑似密钥赋值与长令牌片段。"""
     redacted = INLINE_SECRET_PATTERN.sub(lambda m: m.group(1) + _mask(m.group(2)), text)
-    return TOKEN_INLINE_PATTERN.sub(
+    redacted = TOKEN_INLINE_PATTERN.sub(
         lambda m: _mask(m.group(0)) if _looks_like_token(m.group(0)) else m.group(0),
         redacted,
     )
+    return _redact_userinfo(redacted)
 
 
 def _iso_from_milliseconds(value: Any) -> str | None:
@@ -1123,7 +1539,7 @@ def _render_value(value: Any, segments: tuple[str, ...], limit: int) -> str:
             return json.dumps(_mask(value), ensure_ascii=False)
         if len(value) > 160:
             return json.dumps(value[:160], ensure_ascii=False) + f" …(共 {len(value)} 字符)"
-        return json.dumps(value, ensure_ascii=False)
+        return _redact_userinfo(json.dumps(value, ensure_ascii=False))
     if isinstance(value, bool) or value is None:
         return json.dumps(value)
     if isinstance(value, (int, float)):
@@ -1159,6 +1575,31 @@ def _render_side(label: str, lines: Sequence[str], span: Any, sign: str, max_lin
     return result
 
 
+def _package_view_entries(
+    path: str,
+    local: Source | None,
+    remote: Source | None,
+) -> dict[str, tuple[str, bool, Any, bool, Any]]:
+    """当前快照里逐包 ID -> (标识, 本地有, 本地值, 云端有, 云端值)；仅用于展示。"""
+    local_obj = _package_projection(path, _parse_or_empty(local, path)) if local is not None else {}
+    remote_obj = _package_projection(path, _parse_or_empty(remote, path)) if remote is not None else {}
+    result: dict[str, tuple[str, bool, Any, bool, Any]] = {}
+    for name in PACKAGE_FIELDS.get(path, ()):
+        local_index, _ = _package_index(local_obj.get(name, []))
+        remote_index, _ = _package_index(remote_obj.get(name, []))
+        if local_index is None or remote_index is None:
+            continue
+        for identity in list(local_index) + [item for item in remote_index if item not in local_index]:
+            result[_package_unit_id(path, name, identity)] = (
+                identity,
+                identity in local_index,
+                local_index.get(identity),
+                identity in remote_index,
+                remote_index.get(identity),
+            )
+    return result
+
+
 def _render_unit(
     index: int,
     unit: Mapping[str, Any],
@@ -1171,6 +1612,8 @@ def _render_unit(
     details = [CHANGE_LABELS.get(str(unit.get("change")), str(unit.get("change")))]
     if unit.get("kind") == "json":
         details.append(f"类型 local={unit.get('local_type')} remote={unit.get('remote_type')}")
+    elif unit.get("kind") == "pkg":
+        details.append("包差异块（无自动建议；任何选择都会安装或卸载该包）")
     elif unit.get("kind") == "text":
         lr, rr = unit.get("local_lines"), unit.get("remote_lines")
         details.append(f"本地行 {lr[0]}-{lr[1]}" if lr else "本地行 无")
@@ -1192,6 +1635,20 @@ def _render_unit(
         remote_present, remote_value = _get_pointer(remote_obj, segments)
         result.append(f"      本地: {render_value(local_value, segments) if local_present else '（不存在）'}")
         result.append(f"      云端: {render_value(remote_value, segments) if remote_present else '（不存在）'}")
+    elif kind == "pkg":
+        entry = _package_view_entries(path, local, remote).get(str(unit["id"]))
+        if entry is None:
+            result.append("      （计划与当前快照不一致，无法展示该包条目）")
+        else:
+            identity, local_present, local_item, remote_present, remote_item = entry
+            segments = (str(unit.get("locator", "/packages")).strip("/") or "packages",)
+            result.append(f"      包标识: {render_value(identity, segments)}")
+            result.append(
+                f"      本地: {render_value(local_item, segments) if local_present else '（不存在）'}"
+            )
+            result.append(
+                f"      云端: {render_value(remote_item, segments) if remote_present else '（不存在）'}"
+            )
     elif kind == "text":
         local_lines = _text_parts(path, local.data) if local is not None and local.exists else []
         remote_lines = _text_parts(path, remote.data) if remote is not None and remote.exists else []
@@ -1212,10 +1669,12 @@ def format_plan(
     max_units: int = DEFAULT_MAX_UNITS,
 ) -> str:
     lines = [
-        "Pi 配置同步计划（计划文件不含配置值；以下为脱敏差异视图）",
+        "Pi 配置同步计划（计划文件不含配置值，包差异块 ID 内的包标识除外；以下为脱敏差异视图）",
         f"本地根: {plan['local_root']}",
         f"云端: {plan['base_url']}",
         "决策: local=两端都用本地值；remote=两端都用云端值；union=列表合并；skip=保持差异",
+        "packages: 按包标识逐块（settings.json:pkg:<包标识>），无自动建议，必须逐包显式决策；"
+        "union 对包块无效；整数组 settings.json:json:/packages 决策被拒绝",
         "脱敏: 敏感字段与类似令牌的字符串只显示长度和 SHA256 前 8 位",
     ]
     pending = 0
@@ -1242,6 +1701,9 @@ def format_plan(
         excluded = file_plan.get("excluded") or []
         if excluded:
             lines.append(f"  固定排除（不参与同步，两端各自保留）: {', '.join(str(name) for name in excluded)}")
+        fallback = file_plan.get("packages_fallback")
+        if fallback:
+            lines.append("  包块回退: " + PACKAGE_FALLBACK_NOTES.get(str(fallback), str(fallback)))
         for index, unit in enumerate(units[:max_units], 1):
             if unit.get("auto") is None:
                 pending += 1
@@ -1254,6 +1716,7 @@ def format_plan(
             "这些块必须用 --resolve ID=... / --skip ID / --resolve-file FILE 明确决定后，apply 才会写入。"
         )
     lines.append("带建议的块按建议执行；想推翻建议同样用 --resolve ID=... 指定。")
+    lines.append("包差异块没有建议：任何选择都会安装或卸载该包，必须逐包显式决策。")
     return "\n".join(lines)
 
 
@@ -1276,7 +1739,7 @@ def load_plan(path: Path) -> dict[str, Any]:
         raise SyncError("计划缺少本地根或云端地址")
     files = value.get("files")
     if not isinstance(files, list) or len(files) != len(FILES):
-        raise SyncError("计划必须恰好包含七文件")
+        raise SyncError("计划必须恰好包含六文件")
     if [item.get("path") if isinstance(item, dict) else None for item in files] != list(FILES):
         raise SyncError("计划文件路径或顺序无效")
     for item in files:
@@ -1410,7 +1873,7 @@ def _decision_lines(
                 choice = {"update_remote": "local", "update_local": "remote"}.get(
                     str(unit.get("auto")), "skip"
                 )
-                origin = "建议"
+                origin = "建议" if unit.get("auto") else "未决策"
             if choice != "skip":
                 lines.append(f"  {identity} -> {choice}（{origin}）")
     return lines
@@ -1511,7 +1974,7 @@ def command_apply(args: argparse.Namespace) -> int:
             client,
         )
     if not completed:
-        print("apply 完成：七文件无需写入。")
+        print("apply 完成：六文件无需写入。")
         return 0
     print("apply 完成（不是事务；以下为已完成写入）:")
     for item in completed:
@@ -1524,11 +1987,11 @@ def command_apply(args: argparse.Namespace) -> int:
 
 def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="七文件 Pi 配置 WebDAV 同步；默认命令为 plan。",
+        description="六文件 Pi 配置 WebDAV 同步；默认命令为 plan。",
         epilog="方向：local=本地覆盖云端，remote=云端覆盖本地。mcp.json、skills 与 packages 安装不在范围内。",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
-    plan = subparsers.add_parser("plan", help="读取七文件、生成脱敏计划与细粒度差异视图（默认）")
+    plan = subparsers.add_parser("plan", help="读取六文件、生成脱敏计划与细粒度差异视图（默认）")
     plan.add_argument("--local-root", help="覆盖本地根（默认 ~/.pi/agent）")
     plan.add_argument("--base-url", help="覆盖 HTTPS WebDAV 根 URL")
     plan.add_argument("--plan-file", help="覆盖计划输出路径")

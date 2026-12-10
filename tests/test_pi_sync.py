@@ -52,17 +52,26 @@ class SyncCoreTests(unittest.TestCase):
             pi_sync.validate_resolutions([plan], {})
 
     def test_settings_ignores_non_whitelist_and_union_list(self):
-        local = src({"defaultModel": "a", "packages": ["one"], "theme": "local", "localOnly": 1})
-        remote = src({"defaultModel": "a", "packages": ["two"], "theme": "remote", "remoteOnly": 2})
+        local = src({"defaultModel": "a", "packages": ["one"], "enabledModels": ["m1"],
+                     "theme": "local", "localOnly": 1})
+        remote = src({"defaultModel": "a", "packages": ["two"], "enabledModels": ["m2"],
+                      "theme": "remote", "remoteOnly": 2})
         plan = pi_sync.plan_file("settings.json", local, remote)
-        self.assertEqual(ids(plan), ["settings.json:json:/packages"])
+        # packages 逐包成块；非白名单字段永不参与差异。
+        self.assertEqual(ids(plan), ["settings.json:json:/enabledModels",
+                                     "settings.json:pkg:one",
+                                     "settings.json:pkg:two"])
         self.assertIn("union", plan["units"][0]["allowed"])
         out_local, out_remote = pi_sync.compute_file_outputs(
             "settings.json", local, remote, plan,
-            {"settings.json:json:/packages": "union"},
+            {"settings.json:json:/enabledModels": "union",
+             "settings.json:pkg:one": "skip",
+             "settings.json:pkg:two": "skip"},
         )
-        self.assertEqual(json.loads(out_local)["packages"], ["one", "two"])
-        self.assertEqual(json.loads(out_remote)["packages"], ["one", "two"])
+        self.assertEqual(json.loads(out_local)["enabledModels"], ["m1", "m2"])
+        self.assertEqual(json.loads(out_remote)["enabledModels"], ["m1", "m2"])
+        self.assertEqual(json.loads(out_local)["packages"], ["one"])
+        self.assertEqual(json.loads(out_remote)["packages"], ["two"])
         self.assertEqual(json.loads(out_local)["theme"], "local")
         self.assertEqual(json.loads(out_remote)["theme"], "remote")
 
@@ -118,11 +127,11 @@ class SyncCoreTests(unittest.TestCase):
     def test_markdown_multiple_hunks_are_independent(self):
         local = src("a\nb\nc\nd\ne\nf\ng\n")
         remote = src("A\nb\nc\nd\ne\nf\nG\n")
-        plan = pi_sync.plan_file("mcp-catalog.md", local, remote)
+        plan = pi_sync.plan_file("AGENTS.md", local, remote)
         self.assertEqual(len(plan["units"]), 2)
         first, second = plan["units"]
         out_local, out_remote = pi_sync.compute_file_outputs(
-            "mcp-catalog.md", local, remote, plan,
+            "AGENTS.md", local, remote, plan,
             {first["id"]: "local", second["id"]: "remote"},
         )
         self.assertEqual(out_local, b"a\nb\nc\nd\ne\nf\nG\n")
@@ -193,13 +202,14 @@ class SyncCoreTests(unittest.TestCase):
         self.assertEqual(resolutions, {"models.json:json:/a": "remote"})
 
     def test_union_keeps_local_order_then_remote(self):
-        local = src({"packages": ["a", "b"]})
-        remote = src({"packages": ["b", "c"]})
+        # union 只对普通数组字段有效；packages 逐包成块且拒绝 union（见 test_package_units）。
+        local = src({"enabledModels": ["a", "b"]})
+        remote = src({"enabledModels": ["b", "c"]})
         plan = pi_sync.plan_file("settings.json", local, remote)
         out_local, _ = pi_sync.compute_file_outputs(
             "settings.json", local, remote, plan, {plan["units"][0]["id"]: "union"}
         )
-        self.assertEqual(json.loads(out_local)["packages"], ["a", "b", "c"])
+        self.assertEqual(json.loads(out_local)["enabledModels"], ["a", "b", "c"])
 
     def test_plan_round_trip_matches_recomputed_plan(self):
         """apply 时的快照校验依赖 stored plan == 重算 plan。"""
@@ -210,7 +220,6 @@ class SyncCoreTests(unittest.TestCase):
             "settings.json": (src({"packages": ["a"]}), src({"packages": ["b"]})),
             "presets-plus/config.json": (src({"a": 1}), src({"a": 2})),
             "web-search.json": (src({"ssrf": True}), src({"ssrf": False})),
-            "mcp-catalog.md": (src("x\n"), src("y\n")),
         }
         for path, (local, remote) in fixtures.items():
             plan = pi_sync.plan_file(path, local, remote)
