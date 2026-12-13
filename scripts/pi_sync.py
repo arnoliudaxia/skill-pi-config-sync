@@ -26,6 +26,7 @@ from urllib.request import (
     Request,
     build_opener,
 )
+from xml.etree import ElementTree
 
 FILES: tuple[str, ...] = (
     "AGENTS.md",
@@ -34,7 +35,18 @@ FILES: tuple[str, ...] = (
     "settings.json",
     "presets-plus/config.json",
     "web-search.json",
+    "extensions/pi-openai-toolkit/config.json",
 )
+# 递归同步目录（相对 root 的 POSIX 路径）；两端发现的文件取并集，排序后追加在 FILES 之后。
+SYNC_DIRS: tuple[str, ...] = ("prompts",)
+# PROPFIND 只请求 resourcetype；解析结果仅用于发现文件名，不读取内容。
+PROPFIND_BODY = (
+    b'<?xml version="1.0" encoding="utf-8"?>'
+    b'<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>'
+)
+PROPFIND_MAX_BYTES = 4 * 1024 * 1024
+# 递归深度上限：防御返回自引用/异常深的服务器。
+MAX_SYNC_DIR_DEPTH = 32
 DEFAULT_BASE_URL = "https://dav.jianguoyun.com/dav/配置同步/pi/"
 SETTINGS_FIELDS: tuple[str, ...] = (
     "defaultProvider",
@@ -77,7 +89,7 @@ PACKAGE_FALLBACK_NOTES: dict[str, str] = {
     "non_array": "packages 字段存在非数组，整数组成块，local/remote 可能连带删除另一端独有包",
     "credential": "包标识疑似含凭据（不写入计划），整数组成块，local/remote 可能连带删除另一端独有包",
 }
-PLAN_VERSION = 5
+PLAN_VERSION = 7
 TIMEOUT_SECONDS = 30
 VALUE_LIMIT = 600
 DEFAULT_MAX_LINES = 12
@@ -815,7 +827,15 @@ def _single_json_file_plan(path: str, local: Source, remote: Source) -> dict[str
 def plan_file(path: str, local: Source, remote: Source) -> dict[str, Any]:
     """根据两份当前快照生成只含元数据的单文件计划。"""
     if path not in FILES:
-        raise SyncError(f"拒绝白名单外路径: {path}")
+        if not _is_sync_dir_path(path):
+            raise SyncError(f"拒绝白名单外路径: {path}")
+        # 动态路径同样要通过路径安全检查（无 ..、空段、反斜杠、控制字符）。
+        _validate_relative_path(path)
+        # prompts/ 只按文件名（存在性）同步：两端都有即视为一致，不比较内容；
+        # 仅单侧存在时整文件成块（带复制建议），按决策把源端内容复制到另一端。
+        if local.exists and remote.exists:
+            return _file_plan(path, local, remote, [])
+        return _single_file_plan(path, local, remote)
     if path == "AGENTS.md":
         return _markdown_plan(path, local, remote)
     if path == "presets-plus/config.json":
@@ -828,6 +848,8 @@ def plan_file(path: str, local: Source, remote: Source) -> dict[str, Any]:
     if path == "settings.json":
         return _settings_plan(path, local, remote)
     if path == "web-search.json":
+        return _json_plan(path, local, remote)
+    if path == "extensions/pi-openai-toolkit/config.json":
         return _json_plan(path, local, remote)
     raise SyncError(f"未实现的文件语义: {path}")
 
@@ -1145,7 +1167,7 @@ def compute_file_outputs(
     resolutions: Mapping[str, str],
 ) -> tuple[bytes | None, bytes | None]:
     """从当前内容和计划重新计算最终字节，不从计划读取任何配置值。"""
-    if file_plan.get("path") != path or path not in FILES:
+    if file_plan.get("path") != path or not _allowed_plan_path(path):
         raise SyncError("计划文件结构无效")
     units = file_plan.get("units")
     if not isinstance(units, list):
@@ -1269,7 +1291,12 @@ def normalize_base_url(base_url: str) -> str:
 
 
 def remote_file_url(base_url: str, path: str) -> str:
-    if path not in FILES:
+    # 允许白名单文件本身及其祖先目录（MKCOL 建目录用）、SYNC_DIRS 目录及其子树，
+    # 其余路径一律拒绝。动态路径先过路径安全检查。
+    allowed = _allowed_plan_path(path) or path in SYNC_DIRS or any(
+        f.startswith(path + "/") for f in FILES
+    )
+    if not allowed:
         raise SyncError(f"拒绝白名单外远端路径: {path}")
     encoded = "/".join(quote(part, safe="") for part in path.split("/"))
     return base_url + encoded
@@ -1324,6 +1351,43 @@ class WebDAVClient:
             raise SyncError(f"远端 {path} 未提供 ETag，无法安全同步")
         return Source(data, etag)
 
+    def propfind(self, directory: str) -> list[tuple[str, bool]]:
+        """Depth:1 列举目录直接子项；404 视为空目录。只读 resourcetype。"""
+        headers = {
+            "Content-Type": "application/xml; charset=utf-8",
+            "Depth": "1",
+        }
+        status, response = self._request("PROPFIND", directory, PROPFIND_BODY, headers)
+        if status == 404:
+            return []
+        if status != 207 or response is None:
+            if response is not None:
+                response.close()
+            raise SyncError(
+                f"远端 PROPFIND {directory} 返回 HTTP {status}；重定向也会被拒绝"
+            )
+        try:
+            data = response.read(PROPFIND_MAX_BYTES)
+            overflowed = response.read(1)
+        except OSError:
+            raise SyncError(f"远端 PROPFIND 读取失败: {directory}") from None
+        finally:
+            response.close()
+        if overflowed:
+            raise SyncError(f"远端 PROPFIND {directory} 返回内容过大")
+        return parse_propfind(data, self.base_url, directory)
+
+    def _ensure_parents(self, path: str) -> None:
+        """新建远端文件前逐级 MKCOL 父目录；405 表示目录已存在。"""
+        parts = path.split("/")[:-1]
+        for index in range(1, len(parts) + 1):
+            directory = "/".join(parts[:index])
+            status, response = self._request("MKCOL", directory)
+            if response is not None:
+                response.close()
+            if status not in (201, 405):
+                raise SyncError(f"远端 MKCOL {directory} 返回 HTTP {status}，无法创建目录")
+
     def put(self, path: str, data: bytes, original: Source) -> None:
         headers = {"Content-Type": "application/octet-stream"}
         if original.exists:
@@ -1333,6 +1397,7 @@ class WebDAVClient:
         else:
             # 原资源不存在时没有可匹配的 ETag；用标准创建条件防止竞态覆盖。
             headers["If-None-Match"] = "*"
+            self._ensure_parents(path)
         status, response = self._request("PUT", path, data, headers)
         if response is not None:
             response.close()
@@ -1369,6 +1434,198 @@ def load_credentials(_agents_data: bytes | None) -> Credentials:
     return Credentials(user, password)
 
 
+def _is_sync_dir_path(path: str) -> bool:
+    """path 是否位于某个 SYNC_DIRS 目录之下（不含目录自身）。"""
+    return any(path.startswith(directory + "/") for directory in SYNC_DIRS)
+
+
+def _validate_relative_path(path: str) -> None:
+    """校验同步用相对路径：无绝对路径、空段、..、反斜杠、控制字符。"""
+    if not isinstance(path, str) or not path:
+        raise SyncError("拒绝空路径或非字符串路径")
+    if "\\" in path or any(ord(character) < 0x20 or ord(character) == 0x7F for character in path):
+        raise SyncError("拒绝含反斜杠或控制字符的路径")
+    if path.startswith("/"):
+        raise SyncError(f"拒绝绝对路径: {path}")
+    for segment in path.split("/"):
+        if not segment:
+            raise SyncError(f"拒绝含空路径段的路径: {path}")
+        if segment == "..":
+            raise SyncError(f"拒绝含 .. 的路径: {path}")
+
+
+def _allowed_plan_path(path: str) -> bool:
+    """计划/写入可接受的路径：白名单文件或 SYNC_DIRS 子树内且路径安全。"""
+    if path in FILES:
+        return True
+    if not _is_sync_dir_path(path):
+        return False
+    _validate_relative_path(path)
+    return True
+
+
+def discover_local_dir(root: Path, directory: str) -> list[str]:
+    """递归枚举 root/directory 下的普通文件；跳过符号链接与目录本身。"""
+    _validate_relative_path(directory)
+    stack: list[tuple[Path, tuple[str, ...]]] = [(root / Path(*directory.split("/")), ())]
+    found: list[str] = []
+    while stack:
+        current, parts = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            raise SyncError(f"本地目录读取失败: {directory}") from None
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append((Path(entry.path), parts + (entry.name,)))
+                elif entry.is_file(follow_symlinks=False):
+                    relative = "/".join((directory, *parts, entry.name))
+                    _validate_relative_path(relative)
+                    found.append(relative)
+            except OSError:
+                continue
+    return sorted(found)
+
+
+def _local_name(tag: Any) -> str:
+    """去掉 XML 命名空间前缀：{DAV:}response -> response。"""
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def _relative_from_href(href: str, base_url: str) -> str:
+    """把 PROPFIND 的 href（绝对路径或完整 URL）转成相对 base_url 的路径。
+
+    先 unquote 再剥离 base path，避免不同百分号编码风格导致误判。
+    不属于同一站点或同一根目录的 href 一律拒绝，不静默忽略。
+    """
+    try:
+        parsed = urlsplit(href)
+        base = urlsplit(base_url)
+    except ValueError:
+        raise SyncError("远端 PROPFIND 的 href 无法解析") from None
+    if parsed.scheme or parsed.netloc:
+        if parsed.scheme and base.scheme and parsed.scheme.lower() != base.scheme.lower():
+            raise SyncError("远端 PROPFIND 的 href 指向其他协议")
+        if (parsed.hostname or "").lower() != (base.hostname or "").lower():
+            raise SyncError("远端 PROPFIND 的 href 指向其他站点")
+    path = unquote(parsed.path)
+    base_path = unquote(base.path)
+    if not path.startswith(base_path):
+        raise SyncError("远端 PROPFIND 的 href 不属于同步根")
+    relative = path[len(base_path) :]
+    # 目录 href 通常以 / 结尾；去掉尾部分隔符。
+    return relative.rstrip("/")
+
+
+def parse_propfind(data: bytes, base_url: str, directory: str) -> list[tuple[str, bool]]:
+    """解析 DAV multistatus：返回 (相对路径, 是否集合)，仅限 directory 子树。"""
+    _validate_relative_path(directory)
+    try:
+        root = ElementTree.fromstring(data)
+    except ElementTree.ParseError:
+        raise SyncError(f"远端 PROPFIND {directory} 返回无法解析的 DAV 响应") from None
+    entries: dict[str, bool] = {}
+    prefix = directory + "/"
+    for response in root.iter():
+        if _local_name(response.tag) != "response":
+            continue
+        href: str | None = None
+        collection = False
+        for element in response.iter():
+            name = _local_name(element.tag)
+            if name == "href" and href is None:
+                text = (element.text or "").strip()
+                if text:
+                    href = text
+            elif name == "collection":
+                collection = True
+        if href is None:
+            raise SyncError(f"远端 PROPFIND {directory} 的响应条目缺少 href")
+        relative = _relative_from_href(href, base_url)
+        # 目录自身（或同步根本身）不代表任何文件。
+        if relative in ("", directory):
+            continue
+        if not relative.startswith(prefix):
+            raise SyncError(f"远端 PROPFIND {directory} 返回了目录外的路径")
+        _validate_relative_path(relative)
+        entries[relative] = entries.get(relative, False) or collection
+    return sorted(entries.items())
+
+
+def discover_remote_dir(client: WebDAVClient, directory: str) -> list[str]:
+    """用 PROPFIND Depth:1 递归枚举远端 directory 下的文件相对路径。"""
+    _validate_relative_path(directory)
+    files: dict[str, None] = {}
+    seen_dirs: set[str] = set()
+    stack: list[tuple[str, int]] = [(directory, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > MAX_SYNC_DIR_DEPTH:
+            raise SyncError(f"远端目录递归超过 {MAX_SYNC_DIR_DEPTH} 层: {directory}")
+        for path, is_collection in client.propfind(current):
+            if is_collection:
+                if path in seen_dirs:
+                    continue
+                seen_dirs.add(path)
+                stack.append((path, depth + 1))
+            else:
+                files[path] = None
+    return sorted(files)
+
+
+def discover_paths(local_root: Path, client: WebDAVClient | None = None) -> list[str]:
+    """SYNC_DIRS 两端发现结果的并集（排序）；client 为 None 时只查本地。"""
+    paths: dict[str, None] = {}
+    for directory in SYNC_DIRS:
+        for path in discover_local_dir(local_root, directory):
+            paths[path] = None
+        if client is not None:
+            for path in discover_remote_dir(client, directory):
+                paths[path] = None
+    return sorted(paths)
+
+
+def sync_paths(local_root: Path, client: WebDAVClient | None = None) -> list[str]:
+    """本次运行的完整文件列表：FILES 原顺序 + 排序后的 SYNC_DIRS 动态路径。"""
+    return list(FILES) + discover_paths(local_root, client)
+
+
+def verify_sync_dirs(
+    files: Sequence[Mapping[str, Any]],
+    local_root: Path,
+    client: WebDAVClient,
+) -> None:
+    """apply 前重新发现两端目录集合；新增/删除/改名一律拒绝写入。
+
+    按端分别比对：计划里记录了每个路径在本地/云端是否存在，单侧新增或单侧
+    删除都会改变计划语义，所以不能只比并集。
+    """
+    planned_local: set[str] = set()
+    planned_remote: set[str] = set()
+    for item in files:
+        path = str(item.get("path"))
+        if not _is_sync_dir_path(path):
+            continue
+        if (item.get("local") or {}).get("exists"):
+            planned_local.add(path)
+        if (item.get("remote") or {}).get("exists"):
+            planned_remote.add(path)
+    current_local: set[str] = set()
+    current_remote: set[str] = set()
+    for directory in SYNC_DIRS:
+        current_local.update(discover_local_dir(local_root, directory))
+        current_remote.update(discover_remote_dir(client, directory))
+    if current_local != planned_local or current_remote != planned_remote:
+        raise SyncError(
+            "prompts 目录内容与计划不一致（新增/删除/改名），拒绝 apply；请重新 plan"
+        )
+
+
 def read_local(root: Path, path: str) -> Source:
     try:
         data = (root / Path(*path.split("/"))).read_bytes()
@@ -1379,12 +1636,12 @@ def read_local(root: Path, path: str) -> Source:
     return Source(data)
 
 
-def read_all_local(root: Path) -> dict[str, Source]:
-    return {path: read_local(root, path) for path in FILES}
+def read_all_local(root: Path, paths: Sequence[str] = FILES) -> dict[str, Source]:
+    return {path: read_local(root, path) for path in paths}
 
 
-def read_all_remote(client: WebDAVClient) -> dict[str, Source]:
-    return {path: client.get(path) for path in FILES}
+def read_all_remote(client: WebDAVClient, paths: Sequence[str] = FILES) -> dict[str, Source]:
+    return {path: client.get(path) for path in paths}
 
 
 def atomic_write(path: Path, data: bytes) -> None:
@@ -1439,12 +1696,15 @@ class LocalLock:
 
 
 def build_plan(local_root: Path, base_url: str, local: Mapping[str, Source], remote: Mapping[str, Source]) -> dict[str, Any]:
+    if list(local) != list(remote):
+        raise SyncError("本地与云端快照路径不一致，无法生成计划")
     return {
         "version": PLAN_VERSION,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "local_root": str(local_root),
         "base_url": base_url,
-        "files": [plan_file(path, local[path], remote[path]) for path in FILES],
+        # 键序即动态列表：FILES 原顺序 + 排序后的 SYNC_DIRS 路径。
+        "files": [plan_file(path, local[path], remote[path]) for path in local],
     }
 
 
@@ -1738,10 +1998,19 @@ def load_plan(path: Path) -> dict[str, Any]:
     if not isinstance(value.get("local_root"), str) or not isinstance(value.get("base_url"), str):
         raise SyncError("计划缺少本地根或云端地址")
     files = value.get("files")
-    if not isinstance(files, list) or len(files) != len(FILES):
-        raise SyncError("计划必须恰好包含六文件")
-    if [item.get("path") if isinstance(item, dict) else None for item in files] != list(FILES):
+    if not isinstance(files, list) or len(files) < len(FILES):
+        raise SyncError("计划必须包含白名单七文件，以及 prompts 目录下的动态路径")
+    paths = [item.get("path") if isinstance(item, dict) else None for item in files]
+    if paths[: len(FILES)] != list(FILES):
         raise SyncError("计划文件路径或顺序无效")
+    previous: str | None = None
+    for path in paths[len(FILES) :]:
+        if not isinstance(path, str) or not _is_sync_dir_path(path):
+            raise SyncError("计划含白名单与 prompts 目录之外的动态路径")
+        _validate_relative_path(path)
+        if previous is not None and path <= previous:
+            raise SyncError("计划 prompts 路径未严格递增或存在重复")
+        previous = path
     for item in files:
         if not isinstance(item.get("units"), list):
             raise SyncError("计划缺少差异单元列表")
@@ -1755,11 +2024,22 @@ def _validate_snapshots(
 ) -> None:
     for stored in stored_files:
         path = stored["path"]
-        if stored.get("local") != local[path].metadata():
+        # prompts 文件在 plan 后被删除时，重新发现的快照映射里会缺该键；按不存在处理。
+        local_source = local.get(path, Source())
+        remote_source = remote.get(path, Source())
+        if _is_sync_dir_path(path):
+            # prompts/ 不参与内容比较：只校验两端存在状态；内容变化不阻塞 apply。
+            # 新增/删除/改名由 verify_sync_dirs 在语义校验后兜底拒绝。
+            if bool((stored.get("local") or {}).get("exists")) != local_source.exists:
+                raise SyncError(f"{path} 本地存在状态已变化，拒绝 apply；未写入")
+            if bool((stored.get("remote") or {}).get("exists")) != remote_source.exists:
+                raise SyncError(f"{path} 云端存在状态已变化，拒绝 apply；未写入")
+            continue
+        if stored.get("local") != local_source.metadata():
             raise SyncError(f"{path} 本地 SHA256/存在状态已变化，拒绝 apply；未写入")
-        if stored.get("remote") != remote[path].metadata(remote=True):
+        if stored.get("remote") != remote_source.metadata(remote=True):
             raise SyncError(f"{path} 云端 SHA256/ETag/存在状态已变化，拒绝 apply；未写入")
-        current_semantics = plan_file(path, local[path], remote[path])
+        current_semantics = plan_file(path, local_source, remote_source)
         if current_semantics != stored:
             raise SyncError(f"{path} 当前语义与计划不一致，拒绝 apply；未写入")
 
@@ -1799,6 +2079,8 @@ def apply_plan(
     files = plan["files"]
     _validate_snapshots(files, local, remote)
     validate_resolutions(files, resolutions)
+    # 两端 prompts 文件集合必须仍与计划一致：新增/删除/改名都会改变计划语义。
+    verify_sync_dirs(files, local_root, client)
     changes: list[tuple[str, bytes | None, bytes | None]] = []
     for file_plan in files:
         path = file_plan["path"]
@@ -1897,10 +2179,12 @@ def command_plan(args: argparse.Namespace) -> int:
     local_root = _selected_root(args.local_root)
     base_url = _selected_base(args.base_url)
     with LocalLock(local_root):
-        local = read_all_local(local_root)
-        credentials = load_credentials(local["AGENTS.md"].data)
+        bootstrap = read_all_local(local_root)
+        credentials = load_credentials(bootstrap["AGENTS.md"].data)
         client = WebDAVClient(base_url, credentials)
-        remote = read_all_remote(client)
+        paths = sync_paths(local_root, client)
+        local = read_all_local(local_root, paths)
+        remote = read_all_remote(client, paths)
         plan = build_plan(local_root, base_url, local, remote)
         plan_path = Path(args.plan_file).expanduser().resolve() if args.plan_file else local_root / ".pi-config-sync" / "plan.json"
         write_plan(plan_path, plan)
@@ -1960,10 +2244,12 @@ def command_apply(args: argparse.Namespace) -> int:
     for line in decisions:
         print(line)
     with LocalLock(local_root):
-        local = read_all_local(local_root)
-        credentials = load_credentials(local["AGENTS.md"].data)
+        bootstrap = read_all_local(local_root)
+        credentials = load_credentials(bootstrap["AGENTS.md"].data)
         client = WebDAVClient(base_url, credentials)
-        remote = read_all_remote(client)
+        paths = sync_paths(local_root, client)
+        local = read_all_local(local_root, paths)
+        remote = read_all_remote(client, paths)
         completed, backup_root = apply_plan(
             plan,
             local_root,
@@ -1974,7 +2260,7 @@ def command_apply(args: argparse.Namespace) -> int:
             client,
         )
     if not completed:
-        print("apply 完成：六文件无需写入。")
+        print("apply 完成：白名单文件与 prompts 目录无需写入。")
         return 0
     print("apply 完成（不是事务；以下为已完成写入）:")
     for item in completed:
@@ -1987,11 +2273,13 @@ def command_apply(args: argparse.Namespace) -> int:
 
 def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="六文件 Pi 配置 WebDAV 同步；默认命令为 plan。",
+        description="白名单七文件与 prompts 目录的 Pi 配置 WebDAV 同步；默认命令为 plan。",
         epilog="方向：local=本地覆盖云端，remote=云端覆盖本地。mcp.json、skills 与 packages 安装不在范围内。",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
-    plan = subparsers.add_parser("plan", help="读取六文件、生成脱敏计划与细粒度差异视图（默认）")
+    plan = subparsers.add_parser(
+        "plan", help="读取白名单文件与 prompts 目录、生成脱敏计划与细粒度差异视图（默认）"
+    )
     plan.add_argument("--local-root", help="覆盖本地根（默认 ~/.pi/agent）")
     plan.add_argument("--base-url", help="覆盖 HTTPS WebDAV 根 URL")
     plan.add_argument("--plan-file", help="覆盖计划输出路径")
