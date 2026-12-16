@@ -271,8 +271,8 @@ class LoadPlanTests(unittest.TestCase):
         path.write_text(json.dumps(payload), encoding="utf-8")
         return path
 
-    def test_version_is_seven(self):
-        self.assertEqual(pi_sync.PLAN_VERSION, 7)
+    def test_version_is_eight(self):
+        self.assertEqual(pi_sync.PLAN_VERSION, 8)
 
     def test_valid_dynamic_plan_is_accepted(self):
         with tempfile.TemporaryDirectory() as directory:
