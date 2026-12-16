@@ -4,7 +4,7 @@ Pi skill for reviewing and synchronizing the approved Pi configuration files thr
 
 The scope is seven fixed files plus the `prompts/` directory (synced recursively, union of both sides): `AGENTS.md`, `auth.json`, `models.json`, `settings.json`, `presets-plus/config.json`, `web-search.json`, `extensions/pi-openai-toolkit/config.json`, and every ordinary file discovered under `prompts/` on either side.
 
-The workflow is plan-first: it generates a redacted plan plus a fine-grained, per-block diff view (JSON paths, markdown hunks, whole-file units, and one block per package for `settings.json` → `packages`), requires explicit confirmation before applying changes, verifies local SHA256 and remote WebDAV ETags, and creates local backups before writes.
+The workflow is plan-first: it generates a redacted plan plus a fine-grained, per-block diff view (JSON paths, markdown hunks, whole-file units, and one block per package for `settings.json` → `packages`), requires explicit confirmation before applying changes, verifies local SHA256 and remote WebDAV ETags, and creates local backups before writes. JSON diff blocks print the actual content of both sides (objects field by field, arrays item by item, wrapped onto multiple lines when long); when both sides are arrays the view also compares entries and lists `local-only` / `remote-only` items plus the shared count. Secrets are still masked with `len=` and SHA256 fingerprints. `prompts/` and whole-file units remain name/status only.
 
 `prompts/` directory sync:
 

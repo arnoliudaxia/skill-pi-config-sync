@@ -194,6 +194,53 @@ class SyncCoreTests(unittest.TestCase):
         self.assertNotIn("LOCALPASSWORD123", rendered)
         self.assertNotIn("REMOTEPASSWORD456", rendered)
 
+    def test_rendered_list_diff_shows_item_content(self):
+        # 数组差异要展示具体条目内容（而非「共 N 项」笼统描述）
+        local = src({"models": ["m1", "m2", {"id": "m3", "k": "same"}]})
+        remote = src({"models": ["m1", "m2", {"id": "m4", "k": "same"}]})
+        plan = pi_sync.plan_file("models.json", local, remote)
+        rendered = pi_sync.format_plan(
+            {"local_root": "/tmp", "base_url": "https://x/", "files": [plan]},
+            {"models.json": local},
+            {"models.json": remote},
+        )
+        self.assertIn("仅本地有（1 项）", rendered)
+        self.assertIn("仅云端有（1 项）", rendered)
+        self.assertIn('"id": "m3"', rendered)
+        self.assertIn('"id": "m4"', rendered)
+        self.assertIn("共同项: 2", rendered)
+
+    def test_rendered_list_diff_expands_long_items_and_masks_secrets(self):
+        big = {"id": "big", "nested": {"a": [1, 2, 3]}, "extra": {"k": "v" * 60}}
+        local = src({"models": [big]})
+        remote = src({"models": []})
+        plan = pi_sync.plan_file("models.json", local, remote)
+        rendered = pi_sync.format_plan(
+            {"local_root": "/tmp", "base_url": "https://x/", "files": [plan]},
+            {"models.json": local},
+            {"models.json": remote},
+        )
+        self.assertIn('"id": "big"', rendered)
+        self.assertIn('"nested"', rendered)
+        self.assertNotIn("v" * 60, rendered)
+        self.assertIn("sha=", rendered)
+
+    def test_rendered_type_mismatch_shows_full_content(self):
+        # 一边对象一边字符串时整块展开，仍脱敏
+        local = src({"p": {"id": "x", "nested": {"a": [1, 2, 3]}, "long": "z" * 60}})
+        remote = src({"p": "plain"})
+        plan = pi_sync.plan_file("models.json", local, remote)
+        rendered = pi_sync.format_plan(
+            {"local_root": "/tmp", "base_url": "https://x/", "files": [plan]},
+            {"models.json": local},
+            {"models.json": remote},
+        )
+        self.assertIn('"id": "x"', rendered)
+        self.assertIn('"nested"', rendered)
+        self.assertIn('"plain"', rendered)
+        self.assertNotIn("z" * 60, rendered)
+        self.assertIn("sha=", rendered)
+
     def test_resolution_file_is_supported(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "resolutions.json"

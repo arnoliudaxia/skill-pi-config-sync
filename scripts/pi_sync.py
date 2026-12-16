@@ -1775,6 +1775,24 @@ def _iso_from_milliseconds(value: Any) -> str | None:
         return None
 
 
+def _render_scalar(value: Any, segments: tuple[str, ...], string_limit: int = 160) -> str:
+    if isinstance(value, str):
+        if _sensitive_segments(segments) or _looks_like_token(value):
+            return json.dumps(_mask(value), ensure_ascii=False)
+        if len(value) > string_limit:
+            return json.dumps(value[:string_limit], ensure_ascii=False) + f" …(共 {len(value)} 字符)"
+        return _redact_userinfo(json.dumps(value, ensure_ascii=False))
+    if isinstance(value, bool) or value is None:
+        return json.dumps(value)
+    if isinstance(value, (int, float)):
+        if segments and str(segments[-1]).lower() == "expires":
+            stamp = _iso_from_milliseconds(value)
+            if stamp is not None:
+                return f"{value} ({stamp})"
+        return repr(value) if isinstance(value, float) else str(value)
+    return json.dumps(repr(value), ensure_ascii=False)
+
+
 def _render_value(value: Any, segments: tuple[str, ...], limit: int) -> str:
     if isinstance(value, dict):
         if _sensitive_segments(segments):
@@ -1802,21 +1820,7 @@ def _render_value(value: Any, segments: tuple[str, ...], limit: int) -> str:
                 return f"[… 共 {len(value)} 项]"
             parts.append(piece)
         return "[" + ", ".join(parts) + "]"
-    if isinstance(value, str):
-        if _sensitive_segments(segments) or _looks_like_token(value):
-            return json.dumps(_mask(value), ensure_ascii=False)
-        if len(value) > 160:
-            return json.dumps(value[:160], ensure_ascii=False) + f" …(共 {len(value)} 字符)"
-        return _redact_userinfo(json.dumps(value, ensure_ascii=False))
-    if isinstance(value, bool) or value is None:
-        return json.dumps(value)
-    if isinstance(value, (int, float)):
-        if segments and str(segments[-1]).lower() == "expires":
-            stamp = _iso_from_milliseconds(value)
-            if stamp is not None:
-                return f"{value} ({stamp})"
-        return repr(value) if isinstance(value, float) else str(value)
-    return json.dumps(repr(value), ensure_ascii=False)
+    return _render_scalar(value, segments)
 
 
 def render_value(value: Any, segments: Sequence[str] = (), limit: int = VALUE_LIMIT) -> str:
@@ -1825,6 +1829,140 @@ def render_value(value: Any, segments: Sequence[str] = (), limit: int = VALUE_LI
     if len(text) > limit:
         text = text[: max(limit - 1, 0)] + "…"
     return text
+
+
+def _inline_render(value: Any, segments: tuple[str, ...], width: int) -> str | None:
+    """单行渲染；容器超宽返回 None，交给多行展开。"""
+    if isinstance(value, dict):
+        if _sensitive_segments(segments):
+            return f"{{… {len(value)} 个字段，已脱敏}}"
+        parts: list[str] = []
+        for key in sorted(value, key=str):
+            piece = _inline_render(value[key], segments + (str(key),), width)
+            if piece is None:
+                return None
+            parts.append(f"{json.dumps(str(key), ensure_ascii=False)}: {piece}")
+        text = "{" + ", ".join(parts) + "}"
+        return text if len(text) <= width else None
+    if isinstance(value, list):
+        if _sensitive_segments(segments):
+            return f"[… {len(value)} 项，已脱敏]"
+        parts = []
+        for item in value:
+            piece = _inline_render(item, segments, width)
+            if piece is None:
+                return None
+            parts.append(piece)
+        text = "[" + ", ".join(parts) + "]"
+        return text if len(text) <= width else None
+    return _render_scalar(value, segments, string_limit=300)
+
+
+def render_value_block(
+    value: Any,
+    segments: Sequence[str] = (),
+    indent: str = "        ",
+    width: int = 160,
+) -> list[str]:
+    """展示差异内容用的多行渲染：容器逐项展开，仍做脱敏与令牌掩码。"""
+    seg = tuple(segments)
+    inline = _inline_render(value, seg, width)
+    if inline is not None:
+        return [f"{indent}{inline}"]
+    result: list[str] = []
+
+    def render_into(v: Any, s: tuple[str, ...], pad: str) -> list[str]:
+        """返回该值的展示行（首行以 pad 开头，后续行也含 pad 缩进）。"""
+        inline_text = _inline_render(v, s, width)
+        if inline_text is not None:
+            return [f"{pad}{inline_text}"]
+        if isinstance(v, dict):
+            if _sensitive_segments(s):
+                return [f"{pad}{{… {len(v)} 个字段，已脱敏}}"]
+            if not v:
+                return [f"{pad}{{}}"]
+            lines = [f"{pad}{{"]
+            keys = sorted(v, key=str)
+            for position, key in enumerate(keys):
+                child = v[key]
+                child_seg = s + (str(key),)
+                name = json.dumps(str(key), ensure_ascii=False)
+                if _inline_render(child, child_seg, width) is not None:
+                    lines.append(f"{pad}  {name}: {_inline_render(child, child_seg, width)}")
+                else:
+                    lines.append(f"{pad}  {name}:")
+                    lines.extend(render_into(child, child_seg, pad + "    "))
+                if position < len(keys) - 1:
+                    lines[-1] += ","
+            lines.append(f"{pad}}}")
+            return lines
+        if isinstance(v, list):
+            if _sensitive_segments(s):
+                return [f"{pad}[… {len(v)} 项，已脱敏]"]
+            if not v:
+                return [f"{pad}[]"]
+            lines = [f"{pad}["]
+            for position, item in enumerate(v):
+                item_pad = pad + "  "
+                item_lines = render_into(item, s, item_pad)
+                first = item_lines[0]
+                item_lines[0] = first[: len(item_pad)] + "- " + first[len(item_pad) :]
+                lines.extend(item_lines)
+                if position < len(v) - 1:
+                    lines[-1] += ","
+            lines.append(f"{pad}]")
+            return lines
+        return [f"{pad}{_render_scalar(v, s, string_limit=300)}"]
+
+    result.extend(render_into(value, seg, indent))
+    return result
+
+
+def _canonical_json(value: Any) -> str:
+    try:
+        return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
+def render_list_diff(
+    local: Sequence[Any],
+    remote: Sequence[Any],
+    segments: Sequence[str] = (),
+    indent: str = "        ",
+) -> list[str]:
+    """两个列表按内容比较，列出各自独有项（去重、保序，仍脱敏）。"""
+    local_keys = {_canonical_json(item) for item in local}
+    remote_keys = {_canonical_json(item) for item in remote}
+    local_only: list[Any] = []
+    seen: set[str] = set()
+    for item in local:
+        key = _canonical_json(item)
+        if key not in remote_keys and key not in seen:
+            seen.add(key)
+            local_only.append(item)
+    remote_only: list[Any] = []
+    seen = set()
+    for item in remote:
+        key = _canonical_json(item)
+        if key not in local_keys and key not in seen:
+            seen.add(key)
+            remote_only.append(item)
+    shared = len(local_keys & remote_keys)
+    result: list[str] = []
+    if not local_only and not remote_only:
+        result.append(f"{indent}（条目相同，仅顺序不同；共同 {shared} 项）")
+        return result
+    for label, items in (("仅本地有", local_only), ("仅云端有", remote_only)):
+        if not items:
+            continue
+        result.append(f"{indent}{label}（{len(items)} 项）:")
+        for item in items:
+            lines = render_value_block(item, segments, indent + "  ", width=140)
+            lines[0] = lines[0][: len(indent) + 2] + "- " + lines[0][len(indent) + 2 :]
+            result.extend(lines)
+    result.append(f"{indent}共同项: {shared}")
+    return result
 
 
 def _render_side(label: str, lines: Sequence[str], span: Any, sign: str, max_lines: int) -> list[str]:
@@ -1901,8 +2039,42 @@ def _render_unit(
         remote_obj = _package_projection(path, _parse_or_empty(remote, path)) if remote is not None else {}
         local_present, local_value = _get_pointer(local_obj, segments)
         remote_present, remote_value = _get_pointer(remote_obj, segments)
-        result.append(f"      本地: {render_value(local_value, segments) if local_present else '（不存在）'}")
-        result.append(f"      云端: {render_value(remote_value, segments) if remote_present else '（不存在）'}")
+
+        def append_side(label: str, present: bool, value: Any) -> None:
+            if not present:
+                result.append(f"      {label}: （不存在）")
+                return
+            block = render_value_block(value, segments, indent="        ")
+            if len(block) == 1:
+                result.append(f"      {label}: {block[0].strip()}")
+            else:
+                result.append(f"      {label}:")
+                result.extend(block)
+
+        if (
+            local_present
+            and remote_present
+            and isinstance(local_value, list)
+            and isinstance(remote_value, list)
+        ):
+            result.append(f"      本地: [共 {len(local_value)} 项]")
+            result.append(f"      云端: [共 {len(remote_value)} 项]")
+            result.append("      差异内容（按条目内容比较）:")
+            result.extend(render_list_diff(local_value, remote_value, segments))
+        else:
+            append_side("本地", local_present, local_value)
+            append_side("云端", remote_present, remote_value)
+            if local_present and remote_present and isinstance(local_value, dict) and isinstance(remote_value, dict):
+                changed = [
+                    key
+                    for key in sorted(set(local_value) | set(remote_value), key=str)
+                    if _canonical_json(local_value.get(key)) != _canonical_json(remote_value.get(key))
+                    or (key in local_value) != (key in remote_value)
+                ]
+                if changed:
+                    result.append(
+                        "      差异字段: " + ", ".join(json.dumps(str(key), ensure_ascii=False) for key in changed)
+                    )
     elif kind == "pkg":
         entry = _package_view_entries(path, local, remote).get(str(unit["id"]))
         if entry is None:
