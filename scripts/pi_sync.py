@@ -59,9 +59,9 @@ EXPIRES_SENTINEL = 9007199254740991
 # 固定排除：这些顶层条目永不参与差异计算，也不会被写入；两端各自保留原值。
 # 键为文件路径，值为条目匹配模式（小写、大小写不敏感）：
 #   "kimi"   → 前缀匹配（排除 kimi*）
-#   "=openai" → 精确匹配（只排除 openai，不影响 openai-codex 等）
+#   "=name"  → 精确匹配（只排除 name，不影响同前缀的其他键）
 EXCLUDED_JSON_KEYS: dict[str, tuple[str, ...]] = {
-    "auth.json": ("kimi", "=openai"),
+    "auth.json": ("kimi",),
 }
 # 固定排除（Markdown 段落）：由对应 skill 的 setup 流程管理的段落不参与比较，
 # 不成差异块、不从一端传到另一端、不被覆盖或删除；两端各自保留。
@@ -91,7 +91,7 @@ PACKAGE_FALLBACK_NOTES: dict[str, str] = {
     "non_array": "packages 字段存在非数组，整数组成块，local/remote 可能连带删除另一端独有包",
     "credential": "包标识疑似含凭据（不写入计划），整数组成块，local/remote 可能连带删除另一端独有包",
 }
-PLAN_VERSION = 8
+PLAN_VERSION = 9
 TIMEOUT_SECONDS = 30
 VALUE_LIMIT = 600
 DEFAULT_MAX_LINES = 12

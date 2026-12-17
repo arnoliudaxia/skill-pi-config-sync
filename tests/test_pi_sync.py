@@ -325,18 +325,19 @@ class SyncCoreTests(unittest.TestCase):
         self.assertEqual(json.loads(out_remote)["kimi-coding"], {"access": "REMOTE"})
         self.assertEqual(json.loads(out_remote)["other"], {"key": "a"})
 
-    def test_exact_excluded_key_does_not_cover_prefix_siblings(self):
-        # "=openai" 只排除 openai 精确同名条目，openai-codex 仍照常同步
+    def test_openai_key_is_not_excluded(self):
         local = src({"openai": {"access": "LOCAL"}, "openai-codex": {"access": "L"}})
         remote = src({"openai": {"access": "REMOTE"}, "openai-codex": {"access": "R"}})
         plan = pi_sync.plan_file("auth.json", local, remote)
-        self.assertEqual(ids(plan), ["auth.json:json:/openai-codex"])
-        self.assertEqual(plan["excluded"], ["openai"])
+        self.assertEqual(
+            ids(plan), ["auth.json:json:/openai", "auth.json:json:/openai-codex"]
+        )
+        self.assertNotIn("excluded", plan)
         out_local, out_remote = pi_sync.compute_file_outputs(
-            "auth.json", local, remote, plan, {"auth.json:json:/openai-codex": "local"}
+            "auth.json", local, remote, plan, {"auth.json:json:/openai": "local", "auth.json:json:/openai-codex": "local"}
         )
         self.assertEqual(json.loads(out_local)["openai"], {"access": "LOCAL"})
-        self.assertEqual(json.loads(out_remote)["openai"], {"access": "REMOTE"})
+        self.assertEqual(json.loads(out_remote)["openai"], {"access": "LOCAL"})
         self.assertEqual(json.loads(out_remote)["openai-codex"], {"access": "L"})
 
     def test_exclusion_is_scoped_to_auth_json(self):

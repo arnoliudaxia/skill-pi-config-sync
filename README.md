@@ -28,7 +28,7 @@ Per-package blocks:
 
 Fixed exclusions:
 
-- `EXCLUDED_JSON_KEYS`: `auth.json` → `kimi*` entries (prefix match) and the exact key `openai` (written `=openai`; a `=` prefix means exact match, so `openai-codex` etc. are not covered).
+- `EXCLUDED_JSON_KEYS`: `auth.json` → `kimi*` entries (prefix match). An `=` prefix denotes an exact-match pattern if configured.
 - `EXCLUDED_MD_SECTIONS`: `AGENTS.md` → sections whose heading starts with `## Self-Improving` or `## Proactivity` (managed by the corresponding skills' setup). A section spans from its heading to the next `#`/`##` heading or EOF. Excluded sections are ignored entirely: no diff units, never transferred to the other side, never overwritten or deleted; each side keeps its own. Whole-file creation strips them; whole-file overwrite of a destination that has its own sections is rejected. The plan view lists excluded section prefixes (no content).
 - `EXCLUDED_PACKAGES`: `settings.json` → `packages` → `npm:@companion-ai/feynman`. Matches a string source or an object's `source`, including a nonempty `@version`, tag, or range suffix. Matching is exact and case-sensitive by npm identity, not a name prefix, git/local path, or object's `name`.
 
